@@ -5,6 +5,7 @@ from typing import Literal, cast
 
 import torch
 from torch import Tensor, nn
+from torch.nn.functional import one_hot
 
 from .data import Dataset, bigram_probabilities
 from .device import execution_device
@@ -21,6 +22,7 @@ from .encoding import (
     segmented_amplitudes,
     sequential_factors,
 )
+from .gate_search import GATE_MENU, menu_operators, menu_unitaries, pair_action, reset_branches
 from .quantum import (
     ansatz,
     evolve,
@@ -33,6 +35,11 @@ from .quantum import (
 )
 
 ModelKind = Literal[
+    "gate_search_fixed",
+    "gate_search",
+    "gate_search_context",
+    "gate_search_reset",
+    "gate_search_feedback",
     "prior_content",
     "prior_content_mlp",
     "prior_position",
@@ -75,6 +82,11 @@ ModelKind = Literal[
     "unigram",
 ]
 MODEL_KINDS: tuple[ModelKind, ...] = (
+    "gate_search_fixed",
+    "gate_search",
+    "gate_search_context",
+    "gate_search_reset",
+    "gate_search_feedback",
     "prior_content",
     "prior_content_mlp",
     "prior_position",
@@ -138,6 +150,17 @@ class ModelConfig:
     qcse_window: int | None = None
 
     def __post_init__(self) -> None:
+        if self.kind.startswith("gate_search") and (
+            self.encoder != "auto"
+            or self.decoder != "born"
+            or self.ancilla_size != 2
+            or self.layers < 2
+            or self.freeze_core
+            or not 1 <= self.recent_window <= self.window
+        ):
+            raise ValueError(
+                "Gate search requires Born readout, one ancilla and at least two layers"
+            )
         if self.qcse_window is not None and not 1 <= self.qcse_window <= self.window:
             raise ValueError("The QCSE window must fit the context")
         if self.kind.startswith("prior") and (
@@ -215,6 +238,10 @@ class WordModel(nn.Module):
 
     @property
     def protocol(self) -> str:
+        if self.config.kind.startswith("gate_search"):
+            if self.config.kind in {"gate_search_reset", "gate_search_feedback"}:
+                return "optional mid-circuit ancilla measurement/reset; joint word Born measurement"
+            return "joint word Born measurement after a unitary gate menu"
         if self.config.kind in {
             "hamiltonian",
             "dephased",
@@ -629,6 +656,100 @@ def prior_probabilities(dataset: Dataset, unigram_only: bool = False) -> Tensor:
     if unigram_only:
         counts = unigram.expand_as(counts)
     return torch.cat((counts, unigram), 0)
+
+
+class GateSearchModel(WordModel):
+    """Small hardware-local menu with context angles and learned per-slot gate fractions."""
+
+    prior: Tensor
+    operators: Tensor
+
+    def __init__(self, config: ModelConfig, dataset: Dataset) -> None:
+        super().__init__(config)
+        self.register_buffer("prior", prior_probabilities(dataset))
+        self.register_buffer("operators", menu_operators(), persistent=False)
+        count = qubits(config.size * 2)
+        self.pairs = tuple(
+            tuple(
+                ((q + layer % 2) % count, (q + layer % 2 + 1) % count)
+                for q in range(0, count - 1, 2)
+            )
+            for layer in range(config.layers)
+        )
+        slots = count // 2
+        self.token_angles = nn.Parameter(
+            0.1 * torch.randn(1, 3, config.size, 3 * slots, dtype=torch.float64)
+        )
+        self.offsets = nn.Parameter(torch.zeros(config.layers, slots, 3, dtype=torch.float64))
+        logits = torch.tensor([0, 0, 0, 0, -2, -2, -2], dtype=torch.float64)
+        self.gate_logits = nn.Parameter(
+            logits.repeat(config.layers, slots, 1), requires_grad=config.kind != "gate_search_fixed"
+        )
+        self.type_controller = (
+            nn.Parameter(self.offsets.new_zeros(config.layers, slots, 3, len(GATE_MENU)))
+            if config.kind == "gate_search_context"
+            else None
+        )
+        self.reset_logit = (
+            nn.Parameter(torch.zeros((), dtype=torch.float64))
+            if config.kind in {"gate_search_reset", "gate_search_feedback"}
+            else None
+        )
+        self.feedback_offset = (
+            nn.Parameter(torch.zeros((), dtype=torch.float64))
+            if self.reset_logit is not None
+            else None
+        )
+        self.feedback_contrast = (
+            nn.Parameter(torch.zeros((), dtype=torch.float64))
+            if config.kind == "gate_search_feedback"
+            else None
+        )
+
+    def states(self, contexts: Tensor) -> Tensor:
+        return self.prior[contexts[:, -1]].sqrt().to(torch.complex128)
+
+    def context_controls(self, contexts: Tensor) -> Tensor:
+        pooled = self.config.phase_scale * pooled_angles(
+            contexts, self.token_angles, self.config.recent_window
+        )
+        return pooled.reshape(len(contexts), 1, -1, 3)
+
+    def gate_choices(self, controls: Tensor, hard: bool = False) -> Tensor:
+        logits = self.gate_logits
+        if self.type_controller is not None:
+            logits = logits + (controls.unsqueeze(-2) @ self.type_controller).squeeze(-2)
+        if hard:
+            return one_hot(logits.argmax(-1), len(GATE_MENU)).to(controls.dtype)
+        return logits.softmax(-1)
+
+    def forward(self, contexts: Tensor, hard_gates: bool = False) -> Tensor:
+        prepared = self.states(contexts)
+        states = torch.cat((prepared, torch.zeros_like(prepared)), dim=-1)[:, None]
+        controls = self.context_controls(contexts)
+        gates = menu_unitaries(
+            self.offsets + controls, self.gate_choices(controls, hard_gates), self.operators
+        )
+        weights = states.real.new_ones(1)
+        for layer, pairs in enumerate(self.pairs):
+            for slot, (first, second) in enumerate(pairs):
+                states = pair_action(states, gates[:, layer, slot], first, second)
+            if layer + 1 == self.config.layers // 2 and self.reset_logit is not None:
+                assert self.feedback_offset is not None
+                offset = self.feedback_offset
+                contrast = (
+                    offset.new_zeros(())
+                    if self.feedback_contrast is None
+                    else self.feedback_contrast
+                )
+                feedback = torch.stack((offset - contrast, offset + contrast))
+                measured = reset_branches(states, qubits(self.config.size) - 1, feedback)
+                states = torch.cat((states, measured), dim=1)
+                weights = torch.stack(
+                    (-self.reset_logit, self.reset_logit, self.reset_logit)
+                ).sigmoid()
+        probabilities = states.abs().square().reshape(len(contexts), -1, 2, self.config.size)
+        return (probabilities.sum(2) * weights[None, :, None]).sum(1)
 
 
 def prior_position_logits(config: ModelConfig, table: Tensor) -> nn.Parameter | None:
@@ -1111,6 +1232,8 @@ def _initialize_model(config: ModelConfig, dataset: Dataset, seed: int) -> WordM
     if config.size != dataset.size or config.window != dataset.window:
         raise ValueError("Model and dataset dimensions differ")
     seed_random(seed)
+    if config.kind.startswith("gate_search"):
+        return GateSearchModel(config, dataset)
     if config.kind in {"prior", "prior_unigram", "prior_position", "prior_content"}:
         return PriorModel(config, dataset)
     if config.kind in {"prior_mlp", "prior_position_mlp", "prior_content_mlp"}:
