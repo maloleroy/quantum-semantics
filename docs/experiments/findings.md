@@ -1510,3 +1510,16 @@ is slightly below the training bigram's **23.16%**. The fits use an identical
 512-update budget and the reused 4,096-position validation benchmark.
 Jobs 12157 and 12162 completed on prod10 and job 12164 reproduced every
 validation array exactly on CUDA. The test split was excluded from scoring.
+
+
+## 75. Close-budget controls lead the contextual gate menu (25 November 2026)
+
+A [DGX rerun](gate-search.md#matched-parameter-comparison) compares the same
+23,660-parameter contextual menu against a 24,582-parameter Hamiltonian and a
+24,129-parameter MLP.
+All models use the same 512 updates, three seeds, 128-token inputs and training
+bigram. Validation NLL is **3.05207** for the circuit, **2.99432** for the
+Hamiltonian and **2.99033** for the MLP. Each control improves NLL, expected
+sampling and argmax at all three seeds. Job 12179 reproduced all nine DGX
+validation records exactly. Raw QCSE would require 910 layers to reach 23,660
+trainable angles. Its larger-memory resource probe is queued.

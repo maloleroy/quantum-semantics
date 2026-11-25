@@ -1,5 +1,8 @@
 # Trainable gate types and ancilla reuse on WikiText-2
 
+The [matched parameter comparison](#matched-parameter-comparison) covers
+the contextual circuit, Hamiltonian and MLP at 23,660–24,582 trainable parameters.
+
 ## Designs
 
 Each circuit starts with the square roots of the training-bigram probabilities
@@ -102,7 +105,47 @@ sbatch dgx.sbatch uv run python -m src.cli train --dataset output/gate-search/da
   --batch-size 512 --lr 0.003 --loss nll --selection nll --device cuda --threads 4
 ```
 
-## Validation results
+## Matched parameter comparison
+
+The contextual circuit retains four layers and one ancilla. The Hamiltonian
+and MLP use the existing `prior` and `prior_mlp` models with two rank-three
+stages and a 512-dimensional configuration. Control rank and register size
+were chosen by parameter count before fitting. The three models share the
+fixed training bigram, three pooled context streams, 128-token window, training
+row schedules, eight epochs of 64 Adam updates and minimum validation NLL
+selection.
+
+All nine fits completed on DGX A100 10 GB MIG slices in array 12175. CUDA audit
+12179 reproduced all nine selected validation records exactly. A laptop CPU refit
+during the VPN outage independently matched the DGX results to a maximum
+per-target difference of 2.15 × 10⁻¹¹. Evaluation uses the same 4,096
+validation targets and three seeds as the original pilot.
+
+| Model | Trainable parameters | Validation NLL | Expected sampling success | Argmax accuracy |
+|---|---:|---:|---:|---:|
+| Contextual gate menu | 23,660 | 3.05207 | 23.09% | 34.08% |
+| Hamiltonian | 24,582 | 2.99432 | 23.41% | 34.94% |
+| MLP | 24,129 | 2.99033 | 24.40% | 35.13% |
+
+The Hamiltonian has 3.90% more trainable parameters than the circuit, and the
+MLP has 1.98% more. Both beat the contextual circuit on all three metrics at
+each seed. The Hamiltonian's mean NLL difference against the circuit is
+−0.05776 with a paired 95% article interval [−0.06710, −0.04763].
+The MLP's difference is −0.06174 [−0.07433, −0.04891]. On non-whitespace
+targets the contextual circuit reaches 4.14341 NLL versus 4.06368 for the
+Hamiltonian and 4.07529 for the MLP.
+
+Raw QCSE in the original pilot has 1,664 trainable angles and uses a two-token
+encoder. Achieving 23,660 trainable angles requires 910 layers at 26 angles per
+layer. At batch 512, DGX probe 12178 measured 2.61, 5.12 and 7.62 GiB peak reserved
+memory at 64, 128 and 192 layers. Linear extrapolation to 910 layers gives about
+36 GiB. The 910-layer preflight, job 12180, is queued for a full 80 GB A100.
+These probe measurements provide resource estimates for the raw QCSE fit.
+
+[Matched per-seed metrics](gate-search-matched-scores.csv) ·
+[Matched paired article intervals](gate-search-matched-contrasts.csv)
+
+## Original pilot results
 
 Three-seed means on 4,096 targets from 60 WikiText-2 validation articles.
 
