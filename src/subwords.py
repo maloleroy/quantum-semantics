@@ -6,7 +6,7 @@ import numpy as np
 
 from .data import ARTICLE_TITLE, WIKITEXT_FILES, Dataset, IntArray, Partition, tokenize
 from .storage import fingerprint, write_json
-from .tokenization import CHUNKS, fit_byte_pairs
+from .tokenization import CHUNKS, BytePairs, fit_byte_pairs
 
 
 def raw_wikitext(source: Path) -> dict[str, list[str]]:
@@ -41,6 +41,8 @@ def prepare_subwords(
     train_limit: int = 32768,
     validation_limit: int = 4096,
     test_limit: int = 8192,
+    *,
+    training_codec: BytePairs | None = None,
 ) -> Dataset:
     if window < 1 or min(train_limit, validation_limit, test_limit) < 0:
         raise ValueError("Need a positive window and nonnegative limits")
@@ -56,7 +58,11 @@ def prepare_subwords(
             if group in membership and membership[group] != name:
                 raise ValueError("Normalized article overlaps across official partitions")
             membership[group] = name
-    codec = fit_byte_pairs(texts["train"], vocabulary)
+    if training_codec is not None and training_codec.size != vocabulary:
+        raise ValueError("Training codec vocabulary does not match preparation")
+    codec = (
+        training_codec if training_codec is not None else fit_byte_pairs(texts["train"], vocabulary)
+    )
     lengths = np.asarray([len(piece) for piece in codec.pieces], dtype=np.int64)
     cache: dict[str, tuple[int, ...]] = {}
     encoded: dict[str, list[tuple[int, IntArray]]] = {}
@@ -124,7 +130,11 @@ def prepare_subwords(
             "split_policy": "official WikiText; normalized article overlap rejected",
             "partition_unit": "article",
             "tokenizer": "byte-bpe-v1; separate whitespace/nonwhitespace chunks; no normalization",
-            "tokenizer_fit": "all training articles only, independently of optimization limits",
+            "tokenizer_fit": (
+                "all training articles only, independently of optimization limits"
+                if training_codec is None
+                else "reused supplied training codec"
+            ),
             "vocabulary": vocabulary,
             "merges": len(codec.merges),
             "unused_outcomes": vocabulary - 257 - len(codec.merges),

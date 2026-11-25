@@ -33,8 +33,17 @@ from .quantum import (
     seed_random,
     spectral_action,
 )
+from .scaled import ContextFeatures, GateHead, HamiltonianHead, QCSEHead, small_projection
 
 ModelKind = Literal[
+    "scaled_gate_fixed",
+    "scaled_gate",
+    "scaled_gate_context",
+    "scaled_gate_reset",
+    "scaled_gate_feedback",
+    "scaled_qcse",
+    "scaled_hamiltonian",
+    "scaled_mlp",
     "gate_search_fixed",
     "gate_search",
     "gate_search_context",
@@ -82,6 +91,14 @@ ModelKind = Literal[
     "unigram",
 ]
 MODEL_KINDS: tuple[ModelKind, ...] = (
+    "scaled_gate_fixed",
+    "scaled_gate",
+    "scaled_gate_context",
+    "scaled_gate_reset",
+    "scaled_gate_feedback",
+    "scaled_qcse",
+    "scaled_hamiltonian",
+    "scaled_mlp",
     "gate_search_fixed",
     "gate_search",
     "gate_search_context",
@@ -148,8 +165,18 @@ class ModelConfig:
     amplitude_decay: float = 0.7
     recent_window: int = 4
     qcse_window: int | None = None
+    parameter_budget: int | None = None
 
     def __post_init__(self) -> None:
+        if self.kind.startswith("scaled_") and (
+            self.encoder != "auto"
+            or self.decoder
+            not in ({"born", "marginal"} if self.kind == "scaled_qcse" else {"born"})
+            or self.ancilla_size != 2
+            or self.layers < 2
+            or self.freeze_core
+        ):
+            raise ValueError("Scaled models require the shared input, one ancilla and two layers")
         if self.kind.startswith("gate_search") and (
             self.encoder != "auto"
             or self.decoder != "born"
@@ -238,6 +265,12 @@ class WordModel(nn.Module):
 
     @property
     def protocol(self) -> str:
+        if self.config.kind.startswith("scaled_") and self.config.kind != "scaled_mlp":
+            if self.config.decoder == "marginal":
+                return "QCSE-style independent-bit sampling (multiple preparations)"
+            if self.config.kind in {"scaled_gate_reset", "scaled_gate_feedback"}:
+                return "optional ancilla measurement/reset followed by joint word Born measurement"
+            return "joint word Born measurement after context-controlled evolution"
         if self.config.kind.startswith("gate_search"):
             if self.config.kind in {"gate_search_reset", "gate_search_feedback"}:
                 return "optional mid-circuit ancilla measurement/reset; joint word Born measurement"
@@ -656,6 +689,54 @@ def prior_probabilities(dataset: Dataset, unigram_only: bool = False) -> Tensor:
     if unigram_only:
         counts = unigram.expand_as(counts)
     return torch.cat((counts, unigram), 0)
+
+
+class ScaledModel(WordModel):
+    """Count initialization and a shared controller architecture for matched models."""
+
+    prior: Tensor
+
+    def __init__(self, config: ModelConfig, dataset: Dataset) -> None:
+        super().__init__(config)
+        args = (config.size, config.layers, config.embedding)
+        head: GateHead | HamiltonianHead | QCSEHead | nn.Linear
+        # Keep context initialization identical across the five gate ablations.
+        initial_rng = torch.random.get_rng_state()
+        if config.kind.startswith("scaled_gate"):
+            head = GateHead(*args, config.kind)
+        elif config.kind == "scaled_hamiltonian":
+            head = HamiltonianHead(*args, config.rank)
+        elif config.kind == "scaled_qcse":
+            head = QCSEHead(*args)
+        else:
+            head = small_projection(config.embedding, config.embedding)
+        torch.random.set_rng_state(initial_rng)
+        head_count = (
+            head.budget_count
+            if isinstance(head, GateHead)
+            else sum(parameter.numel() for parameter in head.parameters())
+        )
+        hidden = ContextFeatures.hidden_width(
+            config.size, config.window, config.embedding, config.parameter_budget, head_count
+        )
+        self.controller = ContextFeatures(config.size, config.window, config.embedding, hidden)
+        self.head = head
+        self.register_buffer("prior", prior_probabilities(dataset), persistent=False)
+
+    def states(self, contexts: Tensor) -> Tensor:
+        return self.prior[contexts[:, -1]].sqrt().to(torch.complex128)
+
+    def forward(self, contexts: Tensor) -> Tensor:
+        features = cast(Tensor, self.controller(contexts))
+        if isinstance(self.head, nn.Linear):
+            logits = self.head(features) @ self.controller.tokens.T
+            return cast(Tensor, logits + self.prior[contexts[:, -1]].log()).softmax(-1)
+        initial = self.states(contexts)
+        states = torch.cat((initial, torch.zeros_like(initial)), dim=1)
+        probabilities = cast(Tensor, self.head(states, features))
+        return (
+            independent_bits(probabilities) if self.config.decoder == "marginal" else probabilities
+        )
 
 
 class GateSearchModel(WordModel):
@@ -1232,6 +1313,8 @@ def _initialize_model(config: ModelConfig, dataset: Dataset, seed: int) -> WordM
     if config.size != dataset.size or config.window != dataset.window:
         raise ValueError("Model and dataset dimensions differ")
     seed_random(seed)
+    if config.kind.startswith("scaled_"):
+        return ScaledModel(config, dataset)
     if config.kind.startswith("gate_search"):
         return GateSearchModel(config, dataset)
     if config.kind in {"prior", "prior_unigram", "prior_position", "prior_content"}:

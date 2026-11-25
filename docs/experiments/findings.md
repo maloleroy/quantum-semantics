@@ -1523,3 +1523,15 @@ Hamiltonian and **2.99033** for the MLP. Each control improves NLL, expected
 sampling and argmax at all three seeds. Job 12179 reproduced all nine DGX
 validation records exactly. Raw QCSE would require 910 layers to reach 23,660
 trainable angles. Its larger-memory resource probe is queued.
+
+
+## 76. Four-million-parameter gate and reference models launched (25 November 2026)
+
+The [scaled comparison](scaled-gate-search.md) uses a 4,096-token vocabulary,
+1,048,576 training positions and 32,768 validation positions. The five gate
+arms, Hamiltonian, MLP and contextual QCSE-style control each have 3.956 to 4.000
+million trainable parameters. The largest share comes from the context
+controller, and the prediction-head counts are reported separately. CUDA
+preflight 12182 verified full-batch gradients, updates and memory on a 10 GB
+A100 slice. Array 12183 launches three seeds and 12,288 updates per arm and
+seed. Audit 12184 is queued after the fits.

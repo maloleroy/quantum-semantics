@@ -179,6 +179,8 @@ def fit(
     seed: int,
     output: Path,
     device: str | torch.device = "cpu",
+    *,
+    progress: bool = False,
 ) -> FitRecord:
     target_device = execution_device(device)
     synchronize(target_device)
@@ -209,6 +211,13 @@ def fit(
     for epoch in range((training.epochs if optimizer is not None else 0) + 1):
         measured, _ = evaluate(model, dataset.validation, training.batch_size)
         rows.append({"epoch": epoch, **measured.row()})
+        if progress:
+            print(
+                f"{output.name} epoch {epoch}/{training.epochs} validation NLL "
+                f"{measured.nll:.6f}, sampling {measured.success:.2%}, "
+                f"argmax {measured.accuracy:.2%}",
+                flush=True,
+            )
         if training.factor_norm is not None:
             norms = factor_column_norms(model)
             rows[-1].update(
@@ -302,6 +311,8 @@ def train(
     seeds: list[int],
     root: Path,
     device: str | torch.device = "cpu",
+    *,
+    progress: bool = False,
 ) -> Path:
     if not models or not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("Need models and distinct seeds")
@@ -323,7 +334,15 @@ def train(
     }
     write_json(output / "run.json", settings)
     records = [
-        fit(dataset, config, training, seed, output / f"{config.kind}-s{seed}", target_device)
+        fit(
+            dataset,
+            config,
+            training,
+            seed,
+            output / f"{config.kind}-s{seed}",
+            target_device,
+            progress=progress,
+        )
         for config in models
         for seed in seeds
     ]

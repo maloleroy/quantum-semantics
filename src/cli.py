@@ -55,6 +55,8 @@ class Arguments(argparse.Namespace):
     amplitude_decay: float
     phase_scale: float
     latent: int
+    embedding: int
+    parameter_budget: int | None
     encoder: Literal["auto", "amplitude", "qcse"]
     context_method: ContextMethod
     decoder: Literal["born", "rotated", "marginal"]
@@ -127,6 +129,8 @@ def parse_arguments() -> Arguments:
     fitting.add_argument("--phase-scale", type=float, default=1.0)
     fitting.add_argument("--layers", type=int, default=2)
     fitting.add_argument("--latent", type=int, default=16)
+    fitting.add_argument("--embedding", type=int, default=16)
+    fitting.add_argument("--parameter-budget", type=int, help="Target count for scaled models")
     fitting.add_argument("--encoder", choices=["auto", "amplitude", "qcse"], default="auto")
     fitting.add_argument(
         "--context-method",
@@ -214,6 +218,8 @@ def main() -> None:
                 context_method=args.context_method,
                 decoder=args.decoder,
                 latent=args.latent,
+                embedding=args.embedding,
+                parameter_budget=args.parameter_budget,
                 freeze_core=args.freeze_core,
             )
             for kind in args.models
