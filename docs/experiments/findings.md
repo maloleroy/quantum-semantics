@@ -1488,3 +1488,25 @@ establish a quantum advantage, equivalent model families, or a causal closure of
 the earlier 512-token three-seed gap. Both models use the same fixed optimizer
 recipe without MLP-specific tuning. See [full comparison, learning curves and
 CSV evidence](scale-12-4-mlp.md#completed-comparison--audited-18-november-2026).
+
+
+## 74. Learning gate types improves a shallow circuit modestly (25 November 2026)
+
+The [gate-menu screen](gate-search.md) trains four-layer, 10-qubit circuits
+from training-bigram amplitudes on WikiText-2. It compares a fixed gate menu
+with learned fractions across identity, RX/RY/RZ, Hadamard and both CNOT
+directions. Three DGX seeds reduce NLL from **3.07318** fixed to **3.05792**
+learned and **3.05207** with context-dependent gate choices. The paired article
+intervals for both steps favor the more flexible circuit. A hard per-slot gate
+projection raises contextual NLL to **3.06484**. The average effects of adding
+ancilla measure/reset and adding outcome-dependent RY feedback are each less
+than five millionths of a nat.
+
+The contextual menu outperforms QCSE (**5.29183**) on this budget. The compact
+Hamiltonian (**3.02172**) and compact MLP (**2.99465**) lead it with fewer
+trainable parameters. Larger Hamiltonian and MLP controls reach **2.93247**
+and **2.92475**. The contextual menu's **23.09%** expected sampling success
+is slightly below the training bigram's **23.16%**. The fits use an identical
+512-update budget and the reused 4,096-position validation benchmark.
+Jobs 12157 and 12162 completed on prod10 and job 12164 reproduced every
+validation array exactly on CUDA. The test split was excluded from scoring.
