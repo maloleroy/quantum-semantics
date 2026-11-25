@@ -1,6 +1,7 @@
 # Full Simple English Wikipedia evaluation of the 4,096-token models
 
-Declared 25 November 2026. Repeat the report's [4,096-token comparison](scale-12-4-replication.md)
+Declared 25 November 2026. Repeat the Hamiltonian and matched MLP portion of the
+report's [4,096-token comparison](scale-12-4-replication.md)
 on all 241,787 articles in the pinned 2023-11-01 Simple English Wikipedia
 Parquet snapshot. The [corpus README](../../data/simple-wikipedia-20231101/README.md)
 identifies the source revision and checksum and specifies the article split.
@@ -21,7 +22,6 @@ contexts inside each article as batches are loaded.
 | --- | --- | --- |
 | Hamiltonian | 12 vocabulary qubits plus 4 ancillas, two rank-128 stages, 128-token context, Born readout | 10 GiB A100 MIG |
 | Matched MLP | Same type of input features and 128-token context, 480 hidden units, softmax readout | 10 GiB A100 MIG |
-| Raw QCSE | 12 qubits, 16-token context, 64 layers, product of bit marginals | 40 GiB A100 MIG |
 
 Use seeds 11, 22 and 33, batch 512, Adam at constant learning rate 0.003 with
 gradient clipping at 5, and NLL loss. Each fit has 30 epochs of 524,288 distinct
@@ -32,7 +32,7 @@ seed. Track the number of distinct targets seen across all epochs.
 Select among epochs 0 to 30 by minimum NLL on a fixed sample of 4,096 validation
 targets, breaking ties by higher sampling success and then by earlier epoch.
 Score every eligible target in the validation and held-out test partitions
-after all nine selections are locked. Use the training-count bigram and unigram
+after all six selections are locked. Use the training-count bigram and unigram
 and the deterministic single-space predictor as baselines.
 
 Report token NLL, bits per byte, expected one-draw success and argmax accuracy
@@ -48,8 +48,7 @@ Scripts, logs, data hashes, weights, per-article score sums and CSV summaries
 are under `output/simple_report/`. Every training task first verifies CUDA
 parameters, forward probabilities, gradients and an Adam weight update at
 the full batch size. It records measured timing, host RSS and peak GPU memory,
-then resets the model to its declared seed. The raw QCSE allocation follows
-the prior measured 27.30 GiB reservation at this batch size.
+then resets the model to its declared seed.
 
 ## Submission and resource estimates
 
@@ -62,13 +61,17 @@ respectively.
 | --- | ---: | ---: | ---: | ---: |
 | Matched MLP | 12219 | 12222 | 1.3 + 0.5 | 3.29 GiB |
 | Hamiltonian | 12220 | 12223 | 5.9 + 4.0 | 6.82 GiB |
-| Raw QCSE | 12221 | 12224 | 12.9 + 19.5 | 27.30 GiB |
 
 Training resource estimates use the Simple English CUDA preflight for MLP
-seed 11 and the previous measured report fits for the queued Hamiltonian and
-raw QCSE jobs. The MLP preflight reached 1.73 GiB process RSS. Full-scoring
+seed 11 and the previous measured report fits for the queued Hamiltonian jobs.
+The MLP preflight reached 1.73 GiB process RSS. Full-scoring
 estimates extrapolate batch-512 CUDA measurements from job 12218 on a
 10 GiB slice. All jobs request four CPU threads and 8 GiB host RAM. The
-nine runs total approximately 132 GPU-hours with full validation and test
+six runs total approximately 35 GPU-hours with full validation and test
 scoring, before Slurm queue delays. Baseline scoring is job 12225 and the
 summary is job 12226. The local DGX notifier is active.
+
+The raw QCSE training and scoring arrays (12221 and 12224) were cancelled
+before any tasks started. Slurm releases scoring after both remaining training
+arrays complete successfully and releases the summary after all scoring jobs
+complete successfully.
