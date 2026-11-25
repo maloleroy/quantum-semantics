@@ -9,6 +9,8 @@ __pycache__/
 data/wikitext-2-raw-v1/*.parquet
 data/wikitext-2-raw-v1/*.raw
 data/wikitext-2-raw-v1/upstream-README.md
+data/simple-wikipedia-20231101/*.parquet*
+data/simple-wikipedia-20231101/*.jsonl*
 
 # LaTeX files
 *.aux

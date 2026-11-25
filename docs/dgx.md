@@ -66,7 +66,10 @@ Logs must exist before submission because Slurm opens them before running the sc
 
 ## Run an experiment
 
-Copy prepared NPZ data explicitly, or prepare a corpus in an allocation:
+Copy prepared NPZ data explicitly, or prepare a corpus in an allocation. To use
+[Simple English Wikipedia](../data/simple-wikipedia-20231101/README.md), copy its
+three exported JSONL files to `data/simple-wikipedia-20231101` in the DGX checkout
+and pass that directory as `--data`.
 
 ```bash
 sbatch --wait --job-name=qcse-prepare dgx.sbatch uv run qcse prepare \

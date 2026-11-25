@@ -1,6 +1,7 @@
 """Explicit corpora, train-only vocabulary/statistics and duplicate-safe causal splits."""
 
 import csv
+import json
 import math
 import re
 import unicodedata
@@ -24,6 +25,7 @@ WIKITEXT_FILES = {
     "validation": "wiki.valid.raw",
     "test": "wiki.test.raw",
 }
+ARTICLE_JSONL_FILES = {name: f"{name}.jsonl" for name in WIKITEXT_FILES}
 ARTICLE_TITLE = re.compile(r"^= [^=].* =$", re.UNICODE)
 
 
@@ -78,6 +80,33 @@ def load_wikitext(path: Path) -> dict[str, list[list[str]]]:
             articles.append(current)
         if not articles:
             raise ValueError(f"No WikiText articles in {filename}")
+        partitions[name] = articles
+    return partitions
+
+
+def article_files(path: Path) -> dict[str, str]:
+    if any((path / filename).is_file() for filename in ARTICLE_JSONL_FILES.values()):
+        return ARTICLE_JSONL_FILES
+    return WIKITEXT_FILES
+
+
+def load_article_jsonl(path: Path) -> dict[str, list[str]]:
+    partitions: dict[str, list[str]] = {}
+    for name, filename in ARTICLE_JSONL_FILES.items():
+        articles: list[str] = []
+        with (path / filename).open(encoding="utf-8") as source:
+            for number, line in enumerate(source, 1):
+                record: object = json.loads(line)
+                text: object = (
+                    cast(dict[str, object], record).get("text")
+                    if isinstance(record, dict)
+                    else None
+                )
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError(f"Expected nonempty article text in {filename}:{number}")
+                articles.append(text)
+        if not articles:
+            raise ValueError(f"No articles in {filename}")
         partitions[name] = articles
     return partitions
 
@@ -214,16 +243,27 @@ def prepare(
         raise ValueError("Use a power-of-two vocabulary >=2 and positive window")
     if min(train_limit, validation_limit, test_limit) < 0:
         raise ValueError("Limits must be nonnegative; zero means all eligible targets")
-    official = load_wikitext(source) if source.is_dir() else None
+    files = article_files(source) if source.is_dir() else None
+    article_splits = None
+    split_policy = "normalized sentence groups"
+    if files == ARTICLE_JSONL_FILES:
+        article_splits = {
+            name: [tokenize(text) for text in texts]
+            for name, texts in load_article_jsonl(source).items()
+        }
+        split_policy = "supplied article splits"
+    elif files is not None:
+        article_splits = load_wikitext(source)
+        split_policy = "official WikiText"
     sentences = (
-        [article for articles in official.values() for article in articles]
-        if official is not None
+        [article for articles in article_splits.values() for article in articles]
+        if article_splits is not None
         else load_sentences(source)
     )
     groups = sorted(set(map(tuple, sentences)))
     names = ("train", "validation", "test")
     membership: dict[tuple[str, ...], str] = {}
-    if official is None:
+    if article_splits is None:
         order = np.random.default_rng(seed).permutation(len(groups))
         n_test, n_validation = round(0.2 * len(groups)), round(0.16 * len(groups))
         membership = {
@@ -237,11 +277,11 @@ def prepare(
             for position, index in enumerate(order)
         }
     else:
-        for name, articles in official.items():
+        for name, articles in article_splits.items():
             for article in articles:
                 group = tuple(article)
                 if group in membership and membership[group] != name:
-                    raise ValueError("Normalized article overlaps across official partitions")
+                    raise ValueError("Normalized article overlaps across partitions")
                 membership[group] = name
     gids = {sentence: index for index, sentence in enumerate(groups)}
     counts = Counter(
@@ -311,21 +351,18 @@ def prepare(
             "source": str(source),
             **(
                 {"source_sha256": fingerprint(source)}
-                if official is None
+                if files is None
                 else {
                     "source_files_sha256": {
-                        filename: fingerprint(source / filename)
-                        for filename in WIKITEXT_FILES.values()
+                        filename: fingerprint(source / filename) for filename in files.values()
                     }
                 }
             ),
-            "split_seed": seed if official is None else None,
-            "split_policy": "normalized sentence groups"
-            if official is None
-            else "official WikiText",
-            "partition_unit": "sentence" if official is None else "article",
-            "sentences" if official is None else "articles": len(sentences),
-            "sentence_groups" if official is None else "article_groups": len(groups),
+            "split_seed": seed if files is None else None,
+            "split_policy": split_policy,
+            "partition_unit": "sentence" if files is None else "article",
+            "sentences" if files is None else "articles": len(sentences),
+            "sentence_groups" if files is None else "article_groups": len(groups),
             "vocabulary": size,
             "window": window,
             "eligible_targets": totals,

@@ -1,4 +1,23 @@
-# Next corpus: WikiText-2 Raw
+# Wikipedia corpora
+
+Use `qcse prepare --data data/simple-wikipedia-20231101` for the
+[Simple English Wikipedia sample](../data/simple-wikipedia-20231101/README.md)
+or `--data data/wikitext-2-raw-v1` for the original benchmark. Both support
+`--tokenizer words` and `--tokenizer byte-bpe`.
+
+At 512 vocabulary entries (nine word-register qubits), tokenizers fitted on
+each corpus's training articles gave these results on its full validation split.
+
+| Corpus | Word targets mapped to UNK | BPE tokens per 100 UTF-8 bytes |
+| --- | ---: | ---: |
+| Simple English Wikipedia | 41.77% (57,645 / 138,006) | 64.03 |
+| WikiText-2 Raw | 40.93% (72,380 / 176,858) | 62.68 |
+
+Byte BPE preserved every input byte for both corpora and produced no UNK
+targets. The corpus populations and split policies differ. This check measures
+tokenizer coverage and compression. It did not train or evaluate a model.
+
+## Historical WikiText-2 selection
 
 Update 30 October 2026: a [byte-backed subword preparation and manual screen](experiments/byte-bpe.md)
 is available. It retains raw text and complete byte coverage in a 512-token

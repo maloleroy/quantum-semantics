@@ -14,9 +14,10 @@ Read [research direction](docs/research.md) and the
 Its **24.21% argmax accuracy is a different inference protocol**. No practical
 quantum advantage has been demonstrated.
 
-For connected text, use the downloaded **WikiText-2 Raw** corpus. See the
-[dataset recommendation, local timing estimates and preparation recipe](docs/datasets.md).
-Passing `--data data/wikitext-2-raw-v1` preserves official splits and article context.
+For connected text, choose **Simple English Wikipedia** or **WikiText-2 Raw**
+using `qcse prepare --data`. Download the desired source using the
+[Simple English Wikipedia instructions](data/simple-wikipedia-20231101/README.md)
+or the [WikiText-2 instructions](data/wikitext-2-raw-v1/README.md).
 
 ## Layout
 
@@ -55,14 +56,15 @@ it is not a hardware backend. Add packages with `uv add PACKAGE` or
 ## Run an experiment
 
 ```bash
-uv run qcse prepare --data data/wikitext-2-raw-v1 --tokenizer byte-bpe \
+uv run qcse prepare --data data/simple-wikipedia-20231101 --tokenizer byte-bpe \
   --vocabulary 512 --window 128
 ```
 
-Download the pinned WikiText snapshot using its [instructions](data/wikitext-2-raw-v1/README.md),
-then use the printed dataset path below. Preparation preserves official article
-partitions and fits the tokenizer and statistics on training articles only.
-A limit of zero keeps all eligible targets. `--data` is required.
+Set `--data data/wikitext-2-raw-v1` for the original benchmark with its official
+splits. Both corpora preserve article context and fit the tokenizer and statistics
+on training articles only. Use the printed dataset path below. A limit of zero
+keeps all eligible targets. `--data` is required. See the
+[512-token coverage comparison](docs/datasets.md) for both corpora.
 
 ```bash
 uv run qcse train --dataset output/dataset-.../dataset.npz \
@@ -138,14 +140,14 @@ the fixed input distribution; `prior_mlp` supplies a matched classical correctio
 `prior --freeze-core` fixes bases and base energies while still learning contextual
 energy shifts. See the [count-initialized comparison](docs/experiments/prior-screen.md).
 
-The local WikiText snapshot in `data/wikitext-2-raw-v1/` is ignored and reproducible
-from its tracked manifest. Tests generate their own tiny corpora in temporary directories.
+The local Wikipedia snapshots are ignored and reproducible from their tracked
+download instructions. Tests generate their own tiny corpora in temporary directories.
 Select sources explicitly; do not concatenate related sentence variants as
 independent evidence. Generated prepared datasets and weights belong in `output/`,
 not `data/`.
 
 For open-vocabulary prediction, `prepare --tokenizer byte-bpe` fits byte-pair
-merges on WikiText training articles only and keeps case, numbers and punctuation.
+merges on training articles only and keeps case, numbers and punctuation.
 Set `--vocabulary 512 --window 128` for the declared subword screen. See the [manual subword screen](docs/experiments/byte-bpe.md).
 Use `uv run qcse generate --run RUN --fit FIT --text "The history of " --steps 64`
 for repeated direct token draws. Subword and word scores use different units.

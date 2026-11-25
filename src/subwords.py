@@ -1,10 +1,19 @@
-"""Lossless byte-backed WikiText preparation with training-only merge statistics."""
+"""Lossless byte-backed article preparation with training-only merge statistics."""
 
 from pathlib import Path
 
 import numpy as np
 
-from .data import ARTICLE_TITLE, WIKITEXT_FILES, Dataset, IntArray, Partition, tokenize
+from .data import (
+    ARTICLE_TITLE,
+    WIKITEXT_FILES,
+    Dataset,
+    IntArray,
+    Partition,
+    article_files,
+    load_article_jsonl,
+    tokenize,
+)
 from .storage import fingerprint, write_json
 from .tokenization import CHUNKS, BytePairs, fit_byte_pairs
 
@@ -46,7 +55,10 @@ def prepare_subwords(
 ) -> Dataset:
     if window < 1 or min(train_limit, validation_limit, test_limit) < 0:
         raise ValueError("Need a positive window and nonnegative limits")
-    texts = raw_wikitext(source)
+    if not source.is_dir():
+        raise ValueError("Byte BPE preparation requires a directory of article splits")
+    files = article_files(source)
+    texts = raw_wikitext(source) if files == WIKITEXT_FILES else load_article_jsonl(source)
     # Keep the old normalization-based leakage guard even though byte inputs are lossless.
     canonical = {text: tuple(tokenize(text)) for articles in texts.values() for text in articles}
     groups = sorted(set(canonical.values()))
@@ -56,7 +68,7 @@ def prepare_subwords(
         for text in articles:
             group = canonical[text]
             if group in membership and membership[group] != name:
-                raise ValueError("Normalized article overlaps across official partitions")
+                raise ValueError("Normalized article overlaps across partitions")
             membership[group] = name
     if training_codec is not None and training_codec.size != vocabulary:
         raise ValueError("Training codec vocabulary does not match preparation")
@@ -80,7 +92,7 @@ def prepare_subwords(
         encoded[name] = documents
     totals = {name: sum(len(ids) - 1 for _, ids in docs) for name, docs in encoded.items()}
     if min(totals.values()) < 1:
-        raise ValueError("Need causal targets in every official partition")
+        raise ValueError("Need causal targets in every article partition")
     transitions = np.zeros((vocabulary, vocabulary), dtype=np.float64)
     counts = np.zeros(vocabulary, dtype=np.float64)
     for _, ids in encoded["train"]:
@@ -124,10 +136,12 @@ def prepare_subwords(
         output / "dataset.json",
         {
             "source": str(source),
-            "source_files_sha256": {
-                name: fingerprint(source / name) for name in WIKITEXT_FILES.values()
-            },
-            "split_policy": "official WikiText; normalized article overlap rejected",
+            "source_files_sha256": {name: fingerprint(source / name) for name in files.values()},
+            "split_policy": (
+                "official WikiText; normalized article overlap rejected"
+                if files == WIKITEXT_FILES
+                else "supplied article splits; normalized article overlap rejected"
+            ),
             "partition_unit": "article",
             "tokenizer": "byte-bpe-v1; separate whitespace/nonwhitespace chunks; no normalization",
             "tokenizer_fit": (

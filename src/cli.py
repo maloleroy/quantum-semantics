@@ -72,13 +72,13 @@ def parse_arguments() -> Arguments:
     commands = parser.add_subparsers(dest="command", required=True)
     data = commands.add_parser(
         "prepare",
-        help="Prepare sentence groups or a WikiText directory with official article splits",
+        help="Prepare sentence groups or a directory of article splits",
     )
     data.add_argument(
         "--data",
         type=Path,
         required=True,
-        help="Sentence CSV/text file, or directory containing wiki.{train,valid,test}.raw",
+        help="Sentence CSV/text file, WikiText directory, or train/validation/test JSONL directory",
     )
     data.add_argument("--output", type=Path, default=Path("output"))
     data.add_argument("--vocabulary", type=int, default=64)
