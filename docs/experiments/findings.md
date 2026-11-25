@@ -1522,7 +1522,8 @@ bigram. Validation NLL is **3.05207** for the circuit, **2.99432** for the
 Hamiltonian and **2.99033** for the MLP. Each control improves NLL, expected
 sampling and argmax at all three seeds. Job 12179 reproduced all nine DGX
 validation records exactly. Raw QCSE would require 910 layers to reach 23,660
-trainable angles. Its larger-memory resource probe is queued.
+trainable angles. Its larger-memory resource probe was canceled when the
+four-million-parameter comparison started.
 
 
 ## 76. Four-million-parameter gate and reference models launched (25 November 2026)

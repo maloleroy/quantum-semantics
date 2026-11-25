@@ -139,8 +139,9 @@ Raw QCSE in the original pilot has 1,664 trainable angles and uses a two-token
 encoder. Achieving 23,660 trainable angles requires 910 layers at 26 angles per
 layer. At batch 512, DGX probe 12178 measured 2.61, 5.12 and 7.62 GiB peak reserved
 memory at 64, 128 and 192 layers. Linear extrapolation to 910 layers gives about
-36 GiB. The 910-layer preflight, job 12180, is queued for a full 80 GB A100.
-These probe measurements provide resource estimates for the raw QCSE fit.
+36 GiB. The 910-layer preflight, job 12180, waited for a full 80 GB A100 and
+was canceled while queued when the work moved to the
+[four-million-parameter comparison](scaled-gate-search.md).
 
 [Matched per-seed metrics](gate-search-matched-scores.csv) ·
 [Matched paired article intervals](gate-search-matched-contrasts.csv)
