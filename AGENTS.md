@@ -36,6 +36,7 @@ Once a job has started, run `dgx start` on the local laptop. This will send a no
 - Keep project code directly in `src/`, tests in `tests/`, source datasets in `data/`, general documentation in `docs/`, compact results in `docs/experiments/`, and all generated experiment artifacts and tools in `output/`.
 - Read `docs/research.md` and `docs/experiments/findings.md` before model changes.
   Keep the scientific tests light. No retired job/sweep infrastructure is needed.
+- Start proof-of-concept experiments with one shared seed per model type.
 - Sampling success, argmax accuracy and NLL are distinct. Preserve train-only vocabulary/statistics, sentence-group partitions, the UNK policy, and a declared validation selection criterion. Lock weights before scoring held-out test.
 - Use CSV for tables/histories, NPZ for large arrays/weights, and only small JSON metadata. Do not put array dumps or epoch histories in JSON.
 - Type-hint every function and keep strict Pyright enabled for source and tests.

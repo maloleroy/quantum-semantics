@@ -23,22 +23,22 @@ contexts inside each article as batches are loaded.
 | Hamiltonian | 12 vocabulary qubits plus 4 ancillas, two rank-128 stages, 128-token context, Born readout | 10 GiB A100 MIG |
 | Matched MLP | Same type of input features and 128-token context, 480 hidden units, softmax readout | 10 GiB A100 MIG |
 
-Use seeds 11, 22 and 33, batch 512, Adam at constant learning rate 0.003 with
+Use seed 11 for both models, batch 512, Adam at constant learning rate 0.003 with
 gradient clipping at 5, and NLL loss. Each fit has 30 epochs of 524,288 distinct
 training positions drawn from the full training pool, for 30,720 updates. Draw
-independently at each epoch and share row order across model families within each
-seed. Track the number of distinct targets seen across all epochs.
+independently at each epoch and share row order across model families. Track the
+number of distinct targets seen across all epochs.
 
 Select among epochs 0 to 30 by minimum NLL on a fixed sample of 4,096 validation
 targets, breaking ties by higher sampling success and then by earlier epoch.
 Score every eligible target in the validation and held-out test partitions
-after all six selections are locked. Use the training-count bigram and unigram
+after both selections are locked. Use the training-count bigram and unigram
 and the deterministic single-space predictor as baselines.
 
 Report token NLL, bits per byte, expected one-draw success and argmax accuracy
-on all targets and separately on whitespace and other tokens. Report each seed,
-means and sample SDs, and paired 95% article-bootstrap intervals conditional on
-the locked fits. The metrics characterize this corpus and its own training-fitted
+on all targets and separately on whitespace and other tokens. Report both fits
+and paired 95% article-bootstrap intervals conditional on the locked seed-11
+checkpoints. The metrics characterize this corpus and its own training-fitted
 tokenization.
 
 ## Execution
@@ -59,19 +59,19 @@ respectively.
 
 | Model | Train job | Full validation and test job | Estimated hours per seed, training + scoring | Peak reserved training VRAM |
 | --- | ---: | ---: | ---: | ---: |
-| Matched MLP | 12219 | 12222 | 1.3 + 0.5 | 3.29 GiB |
-| Hamiltonian | 12220 | 12223 | 5.9 + 4.0 | 6.82 GiB |
+| Matched MLP | 12219_11 | 12222_11 | 1.3 + 0.5 | 3.29 GiB |
+| Hamiltonian | 12220_11 | 12223_11 | 5.9 + 4.0 | 6.82 GiB |
 
 Training resource estimates use the Simple English CUDA preflight for MLP
 seed 11 and the previous measured report fits for the queued Hamiltonian jobs.
 The MLP preflight reached 1.73 GiB process RSS. Full-scoring
 estimates extrapolate batch-512 CUDA measurements from job 12218 on a
 10 GiB slice. All jobs request four CPU threads and 8 GiB host RAM. The
-six runs total approximately 35 GPU-hours with full validation and test
+two fits total approximately 12 GPU-hours with full validation and test
 scoring, before Slurm queue delays. Baseline scoring is job 12225 and the
 summary is job 12226. The local DGX notifier is active.
 
-The raw QCSE training and scoring arrays (12221 and 12224) were cancelled
-before any tasks started. Slurm releases scoring after both remaining training
-arrays complete successfully and releases the summary after all scoring jobs
-complete successfully.
+The raw QCSE training and scoring arrays (12221 and 12224) and the seed-22 and
+seed-33 MLP and Hamiltonian tasks were cancelled before those tasks started.
+Slurm releases scoring after both seed-11 training tasks succeed and releases
+the summary after all scoring jobs succeed.

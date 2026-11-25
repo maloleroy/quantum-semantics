@@ -95,6 +95,9 @@ job **12184** depends on successful completion of all fits and replays the
 checkpoints on CUDA before generating results and paired intervals. The laptop
 DGX notifier is active.
 
+Audit **12184** was cancelled while pending on 25 November 2026. The three
+remaining fits in array **12183** continued running.
+
 The batch probes project roughly 24 GPU-hours of optimizer updates, plus
 validation, checkpoint scoring and queue time. The isolated DGX checkout is
 `~/quantum-semantics-scaled-gates-20261125`. The matching local artifacts,
