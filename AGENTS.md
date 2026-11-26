@@ -44,10 +44,13 @@ Once a job has started, run `dgx start` on the local laptop. This will send a no
 
 ## Git and production
 
+- Pull when starting to work and stop immediately if conflicts arise.
 - Format all files before committing.
 - Make atomic commits: commit titles should tell the story of your work process.
 - Commit titles start with a capitalized verb, e.g. "Add", "Merge", "Update", "Fix"... Any meaningful verb is allowed.
 - When you are done and don't think your work requires further review before committing, partiularly for a simple task, commit without asking for permission.
+- Never commit secrets, private keys, or credentials.
+- Only push commits to a remote when the user explicitly asks for a push, or when pushing is an explicit part of the requested task.
 
 ## Code style
 
@@ -61,3 +64,13 @@ Once a job has started, run `dgx start` on the local laptop. This will send a no
 - Compile LaTeX using `lualatex`.
 - The PDF of a LaTeX file or project should be right next to it, not in a `output/` subfolder. For example, a `a/main.tex` should be compiled into `a/main.pdf`
 - Don't over-engineer your work on PDFs.
+
+## Behavior and reporting to the user
+
+- You fully own the code. This is your code, it's entirely yours to extend and refactor. The agent user only cares about the final results, not about you changing existing parts of the code.
+- Be concise and synthetic. Keep your reports short and easy to understand at a glance. Only report about the broad directions of the work, such as research findings, experimental outcomes, or system design.
+- Don't mention specific code or test files, commands, types, etc. unless it really is the heart of the discussion.
+- Don't mention updates to the documentation or changes that are immediate side-effects of the requested changes (but still make sure no side effects are forgotten and that you update the docs).
+- Don't mention that you ran tests or formatting - the user assumes you did before reporting.
+- Be proactive. You are allowed to run commands. Don't ask unless you might very well break things. Don't mention it in your report unless it's something the user *really* should be aware of, should run themselves, or asked.
+- Don't overuse bold text, keep your phrases and tone plain and readable.
