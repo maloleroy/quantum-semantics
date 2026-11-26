@@ -75,3 +75,47 @@ The raw QCSE training and scoring arrays (12221 and 12224) and the seed-22 and
 seed-33 MLP and Hamiltonian tasks were cancelled before those tasks started.
 Slurm releases scoring after both seed-11 training tasks succeed and releases
 the summary after all scoring jobs succeed.
+
+## Held-out results
+
+Both seed-11 fits, both full scoring jobs, the baseline job and the aggregate
+summary finished with Slurm exit code `0:0`. The dataset, source and checkpoint
+hashes matched. The two histories each contain 30,720 updates and select epoch
+30 by validation NLL. Both fits saw the same 14,528,887 distinct training
+positions across epochs. The score archive accounts for every eligible target
+in each validation and test article group.
+
+| Predictor | Test NLL (nats) | Test bits/byte | Test one-draw success | Test argmax |
+| --- | ---: | ---: | ---: | ---: |
+| Matched MLP | 2.756 | 1.748 | 41.57% | 49.88% |
+| 16-qubit Hamiltonian | 3.218 | 2.041 | 30.66% | 44.20% |
+| Training bigram | 3.733 | 2.368 | 28.79% | 38.11% |
+| Training unigram | 5.294 | 3.358 | 11.44% | 33.61% |
+| Always space | ∞ | ∞ | 33.61% | 33.61% |
+
+Across the 11,736,548 test targets, the MLP improves over the Hamiltonian by
+**0.462 nats per token**, **0.293 bits per byte**, **10.91 percentage points in
+one-draw success** and **5.69 points in argmax**. Paired article-bootstrap
+95% intervals for the success and argmax gains are **[10.64, 11.18]** and
+**[5.56, 5.81]** points. These intervals describe variation across test
+articles conditional on the two seed-11 fits.
+
+On the 7,428,047 non-whitespace test targets, the MLP achieves **17.30%** one-draw
+success and **25.17%** argmax against **6.18%** and **15.45%** for the
+Hamiltonian. The MLP leads by **11.12** and **9.72** points respectively. The
+Hamiltonian leads on whitespace argmax (**93.76%** versus **92.48%**) and
+beats the training bigram on all four aggregate test metrics. The deterministic
+space baseline has higher aggregate one-draw success than the Hamiltonian
+because the single-space token occurs in 33.61% of test positions. It assigns
+zero probability to every other target.
+
+Full validation gives the same ordering on all four aggregate metrics.
+MLP training took **1:18:04** and Hamiltonian training **5:43:20**, a **4.4×**
+ratio on 10 GiB slices. Full scoring took **0:29:30** and **4:01:06**. This
+proof of concept compares two locked fits with matched budgets. The article
+intervals do not quantify variation across training seeds. The report's
+WikiText-2 experiment differs in corpus, tokenization, exposure to distinct
+positions, checkpoint epochs and scoring split.
+
+[Full validation and test scores](simple-wikipedia-report-scores.csv) ·
+[Paired article intervals](simple-wikipedia-report-paired.csv)

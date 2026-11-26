@@ -104,3 +104,53 @@ validation, checkpoint scoring and queue time. The isolated DGX checkout is
 launch manifests, runner and retrieval script are under `output/scaled-gate-search/`.
 
 [Full CUDA preflight data](scaled-gate-search-preflight.csv)
+
+## Completed validation comparison
+
+All 24 fit tasks finished with Slurm exit code `0:0`. An offline audit checked
+the dataset and weight hashes, source locks, 12,288 updates per fit, best-epoch
+selection and alignment of the saved validation targets and scores. The
+cancelled GPU audit was not requeued. Results below summarize the saved
+validation predictions from 32,768 targets. The held-out test remains unscored.
+
+| Predictor | NLL (nats) | Bits/byte | One-draw success | Argmax |
+| --- | ---: | ---: | ---: | ---: |
+| MLP | 2.938 | 1.933 | 42.41% | 50.76% |
+| Hamiltonian | 3.119 | 2.053 | 38.52% | 48.32% |
+| Fixed gate menu | 3.427 | 2.255 | 37.22% | 45.44% |
+| Learned menu with feed-forward | 3.428 | 2.256 | 37.22% | 45.44% |
+| Learned menu with measure/reset | 3.428 | 2.256 | 37.21% | 45.45% |
+| Learned gate menu | 3.431 | 2.258 | 37.22% | 45.40% |
+| Contextual gate menu | 3.432 | 2.258 | 37.23% | 45.61% |
+| Training bigram | 3.453 | 2.272 | 37.05% | 44.62% |
+| QCSE-style | 4.700 | 3.093 | 26.93% | 44.04% |
+
+Trained entries are means across seeds 11, 22 and 33. The MLP leads the
+Hamiltonian by **0.182 nats per token**, **3.90 percentage points of one-draw
+success** and **2.44 points of argmax accuracy** on the full validation sample.
+The MLP leads on all three metrics at each seed. The paired 95% article
+intervals for its success and argmax gains are [3.68, 4.12] and [2.13, 2.75]
+percentage points.
+On non-whitespace targets, the MLP reaches **9.50%** one-draw success and
+**18.72%** argmax, versus **5.52%** and **13.74%** for the Hamiltonian.
+
+The five gate-menu arms cluster between **3.427 and 3.432 nats**. Learning
+global gate-type weights worsens NLL relative to the fixed menu by 0.0038
+nats on average and at each seed. The contextual menu improves aggregate
+argmax by 0.22 points over global weights, with the sign reversing at seed 22.
+Measure/reset reduces NLL by 0.0023 nats relative to global weights. The
+additional feed-forward correction changes NLL by −0.0005 nats relative to
+measure/reset, with a paired 95% article interval of [−0.0017, +0.0007].
+These differences are small relative to the gap between the menu arms and the
+Hamiltonian. The QCSE-style model trails the training bigram on all four
+aggregate metrics and takes about 2 h 26 min per fit, versus about 8 min for
+the Hamiltonian and under 4 min for the MLP on the same slice class.
+
+The paired intervals resample validation articles after averaging differences
+across the three locked seeds. Validation also drove checkpoint selection, so
+these intervals describe the saved validation comparisons conditional on the
+fits.
+
+[Per-seed scores](scaled-gate-search-scores.csv) ·
+[Mean scores](scaled-gate-search-means.csv) ·
+[Paired article intervals](scaled-gate-search-paired.csv)
