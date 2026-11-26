@@ -17,6 +17,30 @@ Byte BPE preserved every input byte for both corpora and produced no UNK
 targets. The corpus populations and split policies differ. This check measures
 tokenizer coverage and compression. It did not train or evaluate a model.
 
+## Tokenizers for curated Simple English prose
+
+From the 10,000-article sample, keep the opening paragraph of each article when
+it has 64–256 words and ends in sentence punctuation. Lowercase, fold accents
+and selected typography to ASCII, and collapse whitespace to spaces. Reject
+paragraphs with remaining unsupported characters. Keep 69 elementary tokens
+for lowercase letters, digits, all printable ASCII punctuation and space, plus
+one reserved UNK. The 947 training, 125 validation and 123 test articles keep
+their source partitions.
+
+Fit both tokenizers on training paragraphs only. The whole-word tokenizer
+ranks spellings by frequency times characters saved and emits individual
+characters for words outside its vocabulary. Both tokenizers can absorb a
+leading space. The BPE tokenizer can also represent parts of words. Every
+training and validation chunk round-trips to the normalized input without UNK.
+
+On the same 69,052 validation bytes, 512-entry whitespace-aware BPE uses
+43.63 tokens per 100 bytes versus 58.06 for the 1,024-entry whole-word
+tokenizer. The 1,024-entry whole-word tokenizer keeps 66.52% of actual word
+occurrences as single tokens versus 56.40% for 1,024-entry BPE. BPE spends
+fewer tokens on the words it splits. See [counts and token shares](experiments/simple-tokenizer-rates.csv)
+for both training and validation. This is a tokenizer comparison on normalized
+text, with the test partition reserved for later model evaluation.
+
 ## Historical WikiText-2 selection
 
 Update 30 October 2026: a [byte-backed subword preparation and manual screen](experiments/byte-bpe.md)
