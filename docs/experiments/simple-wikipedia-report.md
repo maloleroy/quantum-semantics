@@ -119,3 +119,49 @@ positions, checkpoint epochs and scoring split.
 
 [Full validation and test scores](simple-wikipedia-report-scores.csv) ·
 [Paired article intervals](simple-wikipedia-report-paired.csv)
+
+## Normalized Simple English and 1,024-entry whitespace-aware BPE
+
+Jobs 12283 and 12284 completed with Slurm exit `0:0`. They used seed 11,
+128-token context inputs and the same 30,720-update training budget. The
+Hamiltonian allocates 10 token qubits and six auxiliary qubits. It has
+34,046,240 trainable parameters, and its matched MLP has 34,045,191. Both fits
+saw the same 14,459,318 unique training positions. Training took 5:35:26 and
+1:13:15, respectively, on 10 GiB slices.
+
+The full source contains 241,787 articles. ASCII normalization lowercases and
+folds accents and typographic punctuation, collapses whitespace, and replaces
+remaining unsupported characters with a question mark. The 1,024-entry
+tokenizer was fitted on training articles only and can attach a leading space
+to a word or subword. All prior article split assignments were preserved.
+There were 89,288,397 eligible training targets.
+
+| Predictor | Selected epoch | Validation NLL | Bits/byte | One-draw success | Top-1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Matched MLP | 28 | 2.885 | 1.785 | 30.32% | 39.55% |
+| 16-qubit Hamiltonian | 29 | 3.481 | 2.154 | 14.40% | 30.22% |
+| Training bigram | Fixed | 3.781 | 2.340 | 9.92% | 19.21% |
+
+The 4,096 validation targets were used for checkpoint selection. The dataset
+and checkpoint hashes and selection histories agree with the saved scores.
+The held-out test and full validation split remain unscored. The Hamiltonian
+exceeds the bigram by 11.01 percentage points in top-1 accuracy and trails
+the MLP by 9.33 points. The latter gap has a paired 95% article-bootstrap
+interval of [8.12, 10.69] points, conditional on seed 11.
+
+| Hamiltonian validation | Normalized Simple English, 1,024 | Raw Simple English, 4,096 | WikiText-2, 4,096 (seed 11) |
+| --- | ---: | ---: | ---: |
+| Whitespace-only targets | 5.47% | 36.82% | 41.82% |
+| Overall top-1 | 30.22% | 44.75% | 49.37% |
+| Non-whitespace top-1 | 27.56% | 16.21% | 14.65% |
+| Overall bits per byte | 2.154 | 2.017 | 2.109 |
+| Non-whitespace bits per byte | 2.161 | 2.301 | 2.543 |
+
+The new model scores better on non-whitespace targets by both reported
+measures, while overall bits per byte rise. The tokenizer changes which
+text is counted as one target, including by merging leading spaces into
+subword pieces. The input bytes, sampled positions and token/auxiliary qubit
+allocation also differ across runs. These are descriptive comparisons.
+
+[Validation scores](simple-ascii16-validation.csv) ·
+[Paired article intervals](simple-ascii16-paired.csv)
