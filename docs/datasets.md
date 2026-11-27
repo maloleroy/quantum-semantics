@@ -41,6 +41,13 @@ fewer tokens on the words it splits. See [counts and token shares](experiments/s
 for both training and validation. This is a tokenizer comparison on normalized
 text, with the test partition reserved for later model evaluation.
 
+An isolation check retrained 1,024-entry BPE with spaces forced to remain
+separate, using the same training and validation paragraphs. On the 69,052
+validation bytes, emitted tokens rose from 26,140 to 35,852, and standalone
+spaces rose from 699 (2.67%) to 11,723 (32.70%). Intact word occurrences rose
+from 56.40% to 58.72%. At the observed token densities, 128 tokens cover
+about 338 bytes with leading-space merges and 247 bytes with separate spaces.
+
 ## Historical WikiText-2 selection
 
 Update 30 October 2026: a [byte-backed subword preparation and manual screen](experiments/byte-bpe.md)
