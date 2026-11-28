@@ -11,6 +11,7 @@ from torch import Tensor
 
 from .data import FloatArray, IntArray, Partition
 from .models import WordModel
+from .quantum import fixed_spectral_bases
 from .storage import Array
 
 
@@ -86,10 +87,12 @@ def evaluate(
     pieces: dict[str, list[Array]] = {
         name: [] for name in ("success", "accuracy", "nll", "targets")
     }
-    with torch.no_grad():
+    with fixed_spectral_bases():
         for start in range(0, len(part.targets), batch_size):
-            contexts = torch.tensor(part.contexts[start : start + batch_size], device=model.device)
-            targets = torch.tensor(part.targets[start : start + batch_size], device=model.device)
+            contexts = torch.as_tensor(
+                part.contexts[start : start + batch_size], device=model.device
+            )
+            targets = torch.as_tensor(part.targets[start : start + batch_size], device=model.device)
             arrays = probability_scores(model(contexts), targets)
             for name in pieces:
                 pieces[name].append(arrays[name])

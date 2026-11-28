@@ -3,7 +3,7 @@
 import torch
 from torch import Tensor
 
-from .quantum import qubits, rotate
+from .quantum import local_gate_product, qubits, rotate
 
 GATE_MENU = ("I", "RX", "RY", "RZ", "H", "CX", "CX_reverse")
 
@@ -58,6 +58,51 @@ def pair_action(states: Tensor, unitary: Tensor, first: int, second: int) -> Ten
     groups = states.reshape(*states.shape[:2], *([2] * count)).movedim(axes, (-2, -1))
     updated = groups.reshape(len(states), -1, 4) @ unitary.transpose(-1, -2)
     return updated.reshape(groups.shape).movedim((-2, -1), axes).reshape_as(states)
+
+
+def pair_layer(states: Tensor, gates: Tensor, pairs: tuple[tuple[int, int], ...]) -> Tensor:
+    """Apply one brickwork layer, handling the ring's wraparound gate separately."""
+    first, second = pairs[-1]
+    if second == 0:
+        if len(pairs) > 1:
+            states = local_gate_product(states, gates[:, :-1], pairs[0][0])
+        return pair_action(states, gates[:, -1], first, second)
+    return local_gate_product(states, gates, pairs[0][0])
+
+
+def measured_pair_layer(states: Tensor, gates: Tensor, first: int, targets: Tensor) -> Tensor:
+    """Return the target's Born probability in each branch of a final brickwork layer.
+
+    Each measured row of a layer of disjoint gates is a tensor product. Split
+    that row in two and contract each half against the state. Only the two
+    possible final ancilla outcomes are needed. The low half is shared by both.
+    """
+    batch, branches, dimension = states.shape
+    count = qubits(dimension)
+    slots = gates.shape[1]
+    outcomes = torch.stack((targets, targets + dimension // 2), dim=1)
+    if first:
+        # The shifted layer starts at wire 1 and may wrap to wire 0.
+        states = states.reshape(batch, branches, -1, 2).transpose(2, 3)
+        outcomes = (outcomes >> 1) | ((outcomes & 1) << (count - 1))
+    ids = torch.arange(slots, device=states.device)
+    rows = (outcomes[:, :, None] >> (2 * ids)) & 3
+    examples = torch.arange(batch, device=states.device)[:, None, None]
+    selected = gates[examples, ids, rows]
+    split = slots // 2
+    low = states.new_ones(batch, 1)
+    for row in selected[:, 0, :split].unbind(1):
+        low = (row[:, :, None] * low[:, None, :]).flatten(1)
+    high = states.new_ones(batch, 2, 1)
+    for row in selected[:, :, split:].unbind(2):
+        high = (row[..., None] * high[:, :, None, :]).flatten(2)
+    if count % 2:
+        bit = outcomes >> (count - 1)
+        spectator = torch.stack((1 - bit, bit), dim=-1)
+        high = (spectator[..., None] * high[:, :, None, :]).flatten(2)
+    partial = states.reshape(batch, -1, low.shape[-1]) @ low[:, :, None]
+    amplitudes = partial.reshape(batch, branches, -1) @ high.transpose(1, 2)
+    return amplitudes.abs().square().sum(-1)
 
 
 def reset_branches(states: Tensor, qubit: int, feedback: Tensor) -> Tensor:

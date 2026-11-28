@@ -1,6 +1,7 @@
 """One fit, validation selection, NPZ checkpoints and a separate locked test step."""
 
 import math
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ from .encoding import ContextMethod
 from .metrics import Metrics, evaluate
 from .models import AncillaModel, LowRankModel, ModelConfig, ModelKind, WordModel, build_model
 from .storage import (
+    Array,
     fingerprint,
     load_weights,
     new_directory,
@@ -192,24 +194,38 @@ def fit(
     output.mkdir()
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = (
-        cast(_Optimizer, torch.optim.Adam(parameters, lr=training.learning_rate))
+        cast(
+            _Optimizer,
+            torch.optim.Adam(
+                parameters, lr=training.learning_rate, fused=target_device.type == "cuda"
+            ),
+        )
         if parameters
         else None
     )
     # Keep training data resident so each optimizer step avoids host/device copies.
-    contexts = torch.tensor(dataset.train.contexts, device=target_device)
-    targets = torch.tensor(dataset.train.targets, device=target_device)
+    source: Array = dataset.train.contexts
+    if (
+        target_device.type == "cuda"
+        and source.size
+        and source.min() >= -1
+        and source.max() <= 32767
+    ):
+        # Transfer packed IDs once. Only the active minibatch needs int64 indexing.
+        source = source.astype(np.int16)
+    contexts = torch.as_tensor(source, device=target_device)
+    del source
+    targets = torch.as_tensor(dataset.train.targets, device=target_device)
     rng = np.random.default_rng(seed)
     seen = np.zeros(len(dataset.train.targets), dtype=np.bool_)
     augmentation = torch.Generator(device=target_device).manual_seed(seed)
-    best: dict[str, torch.Tensor] = {
-        name: value.detach().clone() for name, value in model.state_dict().items()
-    }
+    best: dict[str, torch.Tensor] = {}
+    best_arrays: dict[str, Array] = {}
     best_key, best_epoch = (-float("inf"), -float("inf")), 0
     rows: list[dict[str, object]] = []
     validation = Metrics(0, 0, float("inf"), None, None, None, 0, 0)
     for epoch in range((training.epochs if optimizer is not None else 0) + 1):
-        measured, _ = evaluate(model, dataset.validation, training.batch_size)
+        measured, validation_arrays = evaluate(model, dataset.validation, training.batch_size)
         rows.append({"epoch": epoch, **measured.row()})
         if progress:
             print(
@@ -231,7 +247,12 @@ def fit(
                 epoch,
                 measured,
             )
-            best = {name: value.detach().clone() for name, value in model.state_dict().items()}
+            best_arrays = validation_arrays
+            for name, value in model.state_dict().items():
+                if name in best:
+                    best[name].copy_(value)
+                else:
+                    best[name] = value.clone()
         if epoch == training.epochs or optimizer is None:
             break
         rate = epoch_learning_rate(training, epoch)
@@ -249,20 +270,19 @@ def fit(
         for start in range(0, len(order), training.batch_size):
             ids = order[start : start + training.batch_size]
             optimizer.zero_grad()
-            original = contexts[ids]
+            original = contexts[ids].long()
             augmented = mask_older_context(
                 original, config.recent_window, training.older_context_dropout, augmentation
             )
             if training.older_context_dropout > 0:
                 changed_contexts += (augmented != original).any(dim=1).sum()
-            probabilities = model(augmented)
-            correct = probabilities[torch.arange(len(ids), device=target_device), targets[ids]]
+            correct = model.target_probabilities(augmented, targets[ids])
             loss = (
                 -correct.clamp_min(1e-30).log().mean()
                 if training.loss == "nll"
                 else -correct.mean()
             )
-            loss.backward()
+            torch.autograd.backward(loss)
             torch.nn.utils.clip_grad_norm_(parameters, 5.0)
             optimizer.step()
             normalize_factors(model, training.factor_norm)
@@ -270,10 +290,10 @@ def fit(
         rows[-1]["next_epoch_online_loss"] = float(total) / len(order)
         rows[-1]["next_epoch_masked_contexts"] = int(changed_contexts)
     model.load_state_dict(best)
+    del best, contexts, targets, optimizer
     save_weights(output / "weights.npz", model)
     write_csv(output / "history.csv", rows)
-    _, arrays = evaluate(model, dataset.validation, training.batch_size)
-    save_arrays(output / "validation.npz", arrays)
+    save_arrays(output / "validation.npz", best_arrays)
     train_metrics, _ = evaluate(model, dataset.train, training.batch_size)
     record: FitRecord = {
         "name": output.name,
@@ -319,9 +339,10 @@ def train(
     if len({model.kind for model in models}) != len(models):
         raise ValueError("Use a separate run for duplicate model kinds/configurations")
     target_device = execution_device(device)
-    dataset = Dataset.load(dataset_path)
     output = new_directory(root, "run")
-    dataset.save(output / "dataset.npz")
+    snapshot = output / "dataset.npz"
+    shutil.copyfile(dataset_path, snapshot)
+    dataset = Dataset.load(snapshot)
     source = Path(__file__).parent
     hashes = {path.name: fingerprint(path) for path in source.glob("*.py")}
     settings: dict[str, object] = {

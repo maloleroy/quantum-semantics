@@ -22,7 +22,14 @@ from .encoding import (
     segmented_amplitudes,
     sequential_factors,
 )
-from .gate_search import GATE_MENU, menu_operators, menu_unitaries, pair_action, reset_branches
+from .gate_search import (
+    GATE_MENU,
+    measured_pair_layer,
+    menu_operators,
+    menu_unitaries,
+    pair_layer,
+    reset_branches,
+)
 from .quantum import (
     ansatz,
     evolve,
@@ -32,6 +39,7 @@ from .quantum import (
     readout,
     seed_random,
     spectral_action,
+    target_spectral_probability,
 )
 from .scaled import ContextFeatures, GateHead, HamiltonianHead, QCSEHead, small_projection
 
@@ -263,6 +271,9 @@ class WordModel(nn.Module):
     def forward(self, contexts: Tensor) -> Tensor:
         raise NotImplementedError
 
+    def target_probabilities(self, contexts: Tensor, targets: Tensor) -> Tensor:
+        return self(contexts).gather(1, targets[:, None]).squeeze(1)
+
     @property
     def protocol(self) -> str:
         if self.config.kind.startswith("scaled_") and self.config.kind != "scaled_mlp":
@@ -419,7 +430,7 @@ class LowRankModel(InterleavedModel):
         )
 
     def evolve_states(self, states: Tensor, layer: int) -> Tensor:
-        return spectral_action(states, self.factors[layer], self.energies[layer])
+        return spectral_action(states, self.factors, self.energies[layer], layer=layer)
 
 
 class AncillaModel(WordModel):
@@ -449,7 +460,7 @@ class AncillaModel(WordModel):
             (inputs, inputs.new_zeros(len(inputs), self.dimension - inputs.shape[1])), dim=1
         )
         for layer in range(self.config.layers):
-            states = spectral_action(states, self.factors[layer], self.energies[layer])
+            states = spectral_action(states, self.factors, self.energies[layer], layer=layer)
         return states
 
     def word_probabilities(self, states: Tensor) -> Tensor:
@@ -535,7 +546,7 @@ class ConditionalModel(AncillaModel):
             contexts, self.token_angles, self.config.recent_window
         )
         for layer in range(self.config.layers):
-            states = spectral_action(states, self.factors[layer], self.energies[layer])
+            states = spectral_action(states, self.factors, self.energies[layer], layer=layer)
             if layer < self.config.layers - 1:
                 states = states * torch.exp(-0.5j * (angles[:, layer] @ self.basis_z.T))
         return self.word_probabilities(states)
@@ -570,10 +581,15 @@ def initial_product_angles(config: ModelConfig) -> Tensor:
 
 
 def product_inputs(
-    contexts: Tensor, table: Tensor, offsets: Tensor, config: ModelConfig
+    contexts: Tensor,
+    table: Tensor,
+    offsets: Tensor,
+    config: ModelConfig,
+    *,
+    dtype: torch.dtype = torch.complex128,
 ) -> tuple[Tensor, Tensor]:
     controls = offsets + config.phase_scale * pooled_angles(contexts, table, config.recent_window)
-    return product_states(controls[:, 0]), controls[:, 1:]
+    return product_states(controls[:, 0], dtype=dtype), controls[:, 1:]
 
 
 class ProductModel(AncillaModel):
@@ -610,7 +626,7 @@ class ProductModel(AncillaModel):
             contexts, self.token_angles, self.control_offsets, self.config
         )
         for layer in range(self.config.layers):
-            states = spectral_action(states, self.factors[layer], self.energies[layer])
+            states = spectral_action(states, self.factors, self.energies[layer], layer=layer)
             if layer < self.config.layers - 1:
                 states = states * torch.exp(-0.5j * (controls[:, layer] @ self.basis_z.T))
         return self.word_probabilities(states)
@@ -640,13 +656,21 @@ class AdaptiveModel(ProductModel):
         super().__init__(config)
         self.spectral_angles = nn.Parameter(initial_spectral_angles(config))
 
-    def forward(self, contexts: Tensor) -> Tensor:
+    def target_probabilities(self, contexts: Tensor, targets: Tensor) -> Tensor:
+        return self(contexts, targets)
+
+    def forward(self, contexts: Tensor, targets: Tensor | None = None) -> Tensor:
         states, controls = product_inputs(
             contexts, self.token_angles, self.control_offsets, self.config
         )
         shifts = spectral_controls(contexts, self.spectral_angles, self.config)
         for layer in range(self.config.layers):
-            states = spectral_action(states, self.factors[layer], self.energies[layer] + shifts)
+            energies = self.energies[layer] + shifts
+            if targets is not None and layer == self.config.layers - 1:
+                return target_spectral_probability(
+                    states, self.factors, layer, energies, targets, self.config.size
+                )
+            states = spectral_action(states, self.factors, energies, layer=layer)
             if layer < self.config.layers - 1:
                 states = states * torch.exp(-0.5j * (controls[:, layer] @ self.basis_z.T))
         return self.word_probabilities(states)
@@ -675,10 +699,10 @@ class AdaptiveMLP(WordModel):
 
     def forward(self, contexts: Tensor) -> Tensor:
         states, controls = product_inputs(
-            contexts, self.token_angles, self.control_offsets, self.config
+            contexts, self.token_angles, self.control_offsets, self.config, dtype=torch.float64
         )
         shifts = spectral_controls(contexts, self.spectral_angles, self.config)
-        inputs = torch.cat((states.real, controls.flatten(1), shifts), 1)
+        inputs = torch.cat((states, controls.flatten(1), shifts), 1)
         return cast(Tensor, self.network(inputs)).softmax(-1)
 
 
@@ -726,17 +750,25 @@ class ScaledModel(WordModel):
     def states(self, contexts: Tensor) -> Tensor:
         return self.prior[contexts[:, -1]].sqrt().to(torch.complex128)
 
-    def forward(self, contexts: Tensor) -> Tensor:
+    def target_probabilities(self, contexts: Tensor, targets: Tensor) -> Tensor:
+        return self(contexts, targets)
+
+    def forward(self, contexts: Tensor, targets: Tensor | None = None) -> Tensor:
         features = cast(Tensor, self.controller(contexts))
         if isinstance(self.head, nn.Linear):
             logits = self.head(features) @ self.controller.tokens.T
-            return cast(Tensor, logits + self.prior[contexts[:, -1]].log()).softmax(-1)
-        initial = self.states(contexts)
-        states = torch.cat((initial, torch.zeros_like(initial)), dim=1)
-        probabilities = cast(Tensor, self.head(states, features))
-        return (
-            independent_bits(probabilities) if self.config.decoder == "marginal" else probabilities
-        )
+            probabilities = cast(Tensor, logits + self.prior[contexts[:, -1]].log()).softmax(-1)
+        else:
+            initial = self.states(contexts)
+            states = torch.cat((initial, torch.zeros_like(initial)), dim=1)
+            if targets is not None and isinstance(self.head, (HamiltonianHead, GateHead)):
+                return self.head(states, features, targets)
+            probabilities = cast(Tensor, self.head(states, features))
+            if self.config.decoder == "marginal":
+                return independent_bits(probabilities, targets)
+        if targets is not None:
+            return probabilities.gather(1, targets[:, None]).squeeze(1)
+        return probabilities
 
 
 class GateSearchModel(WordModel):
@@ -804,7 +836,12 @@ class GateSearchModel(WordModel):
             return one_hot(logits.argmax(-1), len(GATE_MENU)).to(controls.dtype)
         return logits.softmax(-1)
 
-    def forward(self, contexts: Tensor, hard_gates: bool = False) -> Tensor:
+    def target_probabilities(self, contexts: Tensor, targets: Tensor) -> Tensor:
+        return self(contexts, targets=targets)
+
+    def forward(
+        self, contexts: Tensor, hard_gates: bool = False, *, targets: Tensor | None = None
+    ) -> Tensor:
         prepared = self.states(contexts)
         states = torch.cat((prepared, torch.zeros_like(prepared)), dim=-1)[:, None]
         controls = self.context_controls(contexts)
@@ -813,8 +850,10 @@ class GateSearchModel(WordModel):
         )
         weights = states.real.new_ones(1)
         for layer, pairs in enumerate(self.pairs):
-            for slot, (first, second) in enumerate(pairs):
-                states = pair_action(states, gates[:, layer, slot], first, second)
+            if targets is not None and layer + 1 == len(self.pairs):
+                measured = measured_pair_layer(states, gates[:, layer], pairs[0][0], targets)
+                return (measured * weights).sum(1)
+            states = pair_layer(states, gates[:, layer], pairs)
             if layer + 1 == self.config.layers // 2 and self.reset_logit is not None:
                 assert self.feedback_offset is not None
                 offset = self.feedback_offset
@@ -911,7 +950,8 @@ class PriorModel(AncillaModel):
             )[:, 0]
         )
         for layer in range(self.config.layers):
-            states = spectral_action(states, self.factors[layer], self.energies[layer] + shifts)
+            energies = self.energies[layer] + shifts
+            states = spectral_action(states, self.factors, energies, layer=layer)
             if layer < self.config.layers - 1:
                 states = states * torch.exp(-0.5j * (angles[:, layer] @ self.basis_z.T))
         return self.word_probabilities(states)
@@ -983,9 +1023,9 @@ class ProductMLP(WordModel):
 
     def forward(self, contexts: Tensor) -> Tensor:
         states, controls = product_inputs(
-            contexts, self.token_angles, self.control_offsets, self.config
+            contexts, self.token_angles, self.control_offsets, self.config, dtype=torch.float64
         )
-        inputs = torch.cat((states.real, controls.flatten(1)), 1)
+        inputs = torch.cat((states, controls.flatten(1)), 1)
         return cast(Tensor, self.network(inputs)).softmax(-1)
 
 
@@ -1047,7 +1087,7 @@ class SequenceModel(AncillaModel):
         )
         states = factor_product(zero, one)
         for layer in range(self.config.layers):
-            states = spectral_action(states, self.factors[layer], self.energies[layer])
+            states = spectral_action(states, self.factors, self.energies[layer], layer=layer)
             if layer < self.config.layers - 1:
                 states = states * torch.exp(-0.5j * (controls[:, layer] @ self.basis_z.T))
         return self.word_probabilities(states)
@@ -1148,7 +1188,7 @@ class StreamModel(AncillaModel):
         for stage in range(self.config.layers):
             if stage:
                 states = states * torch.exp(-0.5j * (controls[:, stage - 1] @ self.basis_z.T))
-            states = spectral_action(states, self.factors[stage], self.energies[stage])
+            states = spectral_action(states, self.factors, self.energies[stage], layer=stage)
         return self.word_probabilities(states)
 
 

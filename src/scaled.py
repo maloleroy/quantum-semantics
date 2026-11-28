@@ -6,12 +6,27 @@ import torch
 from torch import Tensor, nn
 from torch.nn.functional import embedding_bag
 
-from .gate_search import GATE_MENU, menu_operators, menu_unitaries, pair_action, reset_branches
-from .quantum import qubits, rotate, spectral_action
+from .gate_search import (
+    GATE_MENU,
+    measured_pair_layer,
+    menu_operators,
+    menu_unitaries,
+    pair_layer,
+    reset_branches,
+)
+from .quantum import (
+    local_gate_product,
+    qubits,
+    rx_gates,
+    spectral_action,
+    target_spectral_probability,
+)
 
 
 class ContextFeatures(nn.Module):
     """Pool six distance bands, then learn nonlinear features jointly with the head."""
+
+    band_ends: Tensor
 
     def __init__(self, vocabulary: int, window: int, width: int, hidden: int) -> None:
         super().__init__()
@@ -19,6 +34,11 @@ class ContextFeatures(nn.Module):
         self.bands = tuple(
             slice(window - end, window - start)
             for start, end in zip(boundaries[:-1], boundaries[1:], strict=True)
+        )
+        self.register_buffer(
+            "band_ends",
+            torch.tensor([band.stop for band in reversed(self.bands)]),
+            persistent=False,
         )
         self.tokens = nn.Parameter(torch.randn(vocabulary, width, dtype=torch.float64) * 0.1)
         self.network = nn.Sequential(
@@ -29,20 +49,25 @@ class ContextFeatures(nn.Module):
         ).double()
 
     def forward(self, contexts: Tensor) -> Tensor:
-        portions: list[Tensor] = []
-        for band in self.bands:
-            ids = contexts[:, band]
-            valid = (ids >= 0).to(self.tokens.dtype)
-            weights = valid / valid.sum(1, keepdim=True).clamp_min(1)
-            portions.append(
-                embedding_bag(
-                    ids.clamp_min(0).contiguous(),
-                    self.tokens,
-                    mode="sum",
-                    per_sample_weights=weights,
-                )
-            )
-        return cast(Tensor, self.network(torch.cat(portions, dim=1)))
+        # Each example's bands are contiguous in chronological order. A single
+        # embedding reduction accumulates all band means and their table gradients.
+        batch, window = contexts.shape
+        ends = torch.arange(batch, device=contexts.device)[:, None] * window + self.band_ends
+        offsets = torch.cat((ends.new_zeros(1), ends.flatten()))
+        valid = contexts >= 0
+        pooled = embedding_bag(
+            contexts.clamp_min(0).reshape(-1),
+            self.tokens,
+            offsets,
+            mode="sum",
+            per_sample_weights=valid.to(self.tokens.dtype).reshape(-1),
+            include_last_offset=True,
+        )
+        cumulative = valid.cumsum(1)[:, self.band_ends - 1]
+        counts = cumulative.diff(dim=1, prepend=cumulative.new_zeros(batch, 1))
+        means = pooled.reshape(batch, len(self.bands), -1) / counts.clamp_min(1)[:, :, None]
+        features = means.flip((1,)).flatten(1)
+        return cast(Tensor, self.network(features))
 
     @staticmethod
     def hidden_width(
@@ -117,7 +142,7 @@ class GateHead(nn.Module):
             self.angles.weight.numel() + self.angles.bias.numel() + (width + 1) * self.gates.numel()
         )
 
-    def forward(self, states: Tensor, features: Tensor) -> Tensor:
+    def forward(self, states: Tensor, features: Tensor, targets: Tensor | None = None) -> Tensor:
         angles = self.angles(features).reshape(len(features), *self.gates.shape[:-1], 3)
         logits = self.gates
         if self.context_gates is not None:
@@ -126,8 +151,10 @@ class GateHead(nn.Module):
         states = states[:, None]
         weights = states.real.new_ones(1)
         for layer, pairs in enumerate(self.pairs):
-            for slot, (first, second) in enumerate(pairs):
-                states = pair_action(states, unitaries[:, layer, slot], first, second)
+            if targets is not None and layer + 1 == len(self.pairs):
+                measured = measured_pair_layer(states, unitaries[:, layer], pairs[0][0], targets)
+                return (measured * weights).sum(1)
+            states = pair_layer(states, unitaries[:, layer], pairs)
             if layer + 1 == len(self.pairs) // 2 and self.reset is not None:
                 assert self.correction is not None
                 offset = self.correction[0]
@@ -166,9 +193,11 @@ class QCSEHead(nn.Module):
 
     def forward(self, states: Tensor, features: Tensor) -> Tensor:
         weights = self.weights(features).reshape(len(features), self.layers, -1)
-        for layer in weights.unbind(dim=1):
-            for q in range(self.count):
-                states = rotate(states, q, layer[:, 2 * q], "x")
+        for index, layer in enumerate(weights.unbind(dim=1)):
+            states = local_gate_product(states, rx_gates(layer[:, : 2 * self.count : 2]), 0)
+            # A terminal diagonal phase leaves every Born probability invariant.
+            if index + 1 == self.layers:
+                break
             phase = (
                 torch.cat((layer[:, 1 : 2 * self.count : 2], layer[:, 2 * self.count :]), dim=1)
                 @ self.phase_basis
@@ -194,7 +223,7 @@ class HamiltonianHead(nn.Module):
         )
         self.register_buffer("signs", z_signs(size * 2).T.contiguous(), persistent=False)
 
-    def forward(self, states: Tensor, features: Tensor) -> Tensor:
+    def forward(self, states: Tensor, features: Tensor, targets: Tensor | None = None) -> Tensor:
         controls = self.controls(features)
         energies = controls[:, : len(self.factors) * self.rank].reshape(
             len(features), len(self.factors), self.rank
@@ -202,8 +231,12 @@ class HamiltonianHead(nn.Module):
         rotations = controls[:, len(self.factors) * self.rank :].reshape(
             len(features), len(self.factors) - 1, self.signs.shape[0]
         )
-        for layer, factors in enumerate(self.factors):
-            states = spectral_action(states, factors, energies[:, layer])
+        for layer in range(len(self.factors)):
+            if targets is not None and layer == len(self.factors) - 1:
+                return target_spectral_probability(
+                    states, self.factors, layer, energies[:, layer], targets, self.size
+                )
+            states = spectral_action(states, self.factors, energies[:, layer], layer=layer)
             if layer < len(self.factors) - 1:
                 states = states * torch.exp(-0.5j * (rotations[:, layer] @ self.signs))
         return word_measurement(states, self.size)

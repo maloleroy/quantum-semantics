@@ -1,5 +1,9 @@
 """Differentiable CPU/CUDA statevectors, small gates and exact Hermitian evolution."""
 
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
 from typing import Literal, Protocol, cast
 
 import torch
@@ -87,6 +91,40 @@ def rotate(states: Tensor, qubit: int, angle: Tensor, axis: Axis) -> Tensor:
     return torch.stack((left, right), dim=2).reshape_as(states)
 
 
+def local_gate_product(states: Tensor, gates: Tensor, first: int) -> Tensor:
+    """Apply adjacent disjoint gates ordered from low to high qubit.
+
+    Group up to four wires into a small Kronecker product. Each batched GEMM
+    writes the contracted wires at the high end, exposing the next group at
+    the low end without repacking a full statevector between contractions.
+    Leading state dimensions after the batch (e.g. reset branches) are spectators.
+    """
+    gate_batches, slots, width, _ = gates.shape
+    batch = len(states)
+    wires = width.bit_length() - 1
+    low = 1 << first
+    span = width**slots
+    blocks = states.reshape(batch, -1, span, low).transpose(2, 3)
+    spectators = blocks.shape[1]
+    group_size = 4 // wires
+    for start in range(0, slots, group_size):
+        group = gates[:, start : start + group_size]
+        matrix = group[:, 0]
+        for high in group.unbind(1)[1:]:
+            matrix = (high[:, :, None, :, None] * matrix[:, None, :, None, :]).reshape(
+                gate_batches, high.shape[1] * matrix.shape[1], -1
+            )
+        vectors = blocks.reshape(batch, -1, matrix.shape[1])
+        blocks = matrix @ vectors.transpose(1, 2)
+    return blocks.reshape(batch, span, spectators, low).permute(0, 2, 1, 3).reshape_as(states)
+
+
+def rx_gates(angles: Tensor) -> Tensor:
+    half = angles / 2
+    cosine, sine = half.cos(), -1j * half.sin()
+    return torch.stack((cosine, sine, sine, cosine), -1).reshape(*angles.shape, 2, 2)
+
+
 def cnot(states: Tensor, control: int, target: int) -> Tensor:
     count = qubits(states.shape[1])
     if control == target or min(control, target) < 0 or max(control, target) >= count:
@@ -103,13 +141,12 @@ def ansatz(states: Tensor, weights: Tensor) -> Tensor:
     indices = torch.arange(states.shape[1], device=states.device)
     bits = ((indices[:, None] >> torch.arange(count, device=states.device)) & 1).double()
     z = 1 - 2 * bits
-    for layer in weights:
-        for q in range(count):
-            states = rotate(states, q, layer[2 * q], "x")
-        phase = z @ layer[1 : 2 * count : 2]
-        for q in range(count - 1):
-            phase = phase + layer[2 * count + q] * bits[:, q] * z[:, q + 1]
-        states = states * torch.exp(-0.5j * phase)
+    phase_basis = torch.cat((z, bits[:, :-1] * z[:, 1:]), dim=1)
+    phases = torch.cat((weights[:, 1 : 2 * count : 2], weights[:, 2 * count :]), dim=1)
+    phases = torch.exp(-0.5j * (phases @ phase_basis.T))
+    rotations = rx_gates(weights[:, : 2 * count : 2])
+    for rotation, phase in zip(rotations.unbind(), phases.unbind(), strict=True):
+        states = local_gate_product(states, rotation[None], 0) * phase
     return states
 
 
@@ -122,13 +159,19 @@ def readout(states: Tensor, angles: Tensor) -> Tensor:
     return states
 
 
-def independent_bits(probabilities: Tensor) -> Tensor:
+def independent_bits(probabilities: Tensor, targets: Tensor | None = None) -> Tensor:
     """Classical marginal decoder; not the circuit's joint one-shot distribution."""
     count = qubits(probabilities.shape[1])
     ids = torch.arange(probabilities.shape[1], device=probabilities.device)
     bits = ((ids[:, None] >> torch.arange(count, device=probabilities.device)) & 1).bool()
     marginals = probabilities @ bits.double()
-    return torch.where(bits[None], marginals[:, None], 1 - marginals[:, None]).prod(-1)
+    if targets is not None:
+        return torch.where(bits[targets], marginals, 1 - marginals).prod(-1)
+    joint = probabilities.new_ones(len(probabilities), 1)
+    for bit in marginals.unbind(1):
+        one = bit[:, None]
+        joint = torch.cat((joint * (1 - one), joint * one), dim=1)
+    return joint
 
 
 def graph_hamiltonian(counts: Tensor, directed: bool = False) -> Tensor:
@@ -154,7 +197,47 @@ def orthonormal_columns(factors: Tensor) -> Tensor:
     return basis
 
 
-def spectral_action(states: Tensor, factors: Tensor, energies: Tensor) -> Tensor:
-    """Apply exp(-i Q diag(energies) Q†) without forming a dense operator."""
-    basis = orthonormal_columns(factors)
-    return states + ((states @ basis.conj()) * (torch.exp(-1j * energies) - 1)) @ basis.T
+def _layer_basis(factors: Tensor, layer: int) -> Tensor:
+    return orthonormal_columns(factors[layer])
+
+
+_basis: ContextVar[Callable[[Tensor, int], Tensor]] = ContextVar(
+    "layer_basis", default=_layer_basis
+)
+
+
+@contextmanager
+def fixed_spectral_bases() -> Generator[None, None, None]:
+    """Reuse reduced QR across batches of one evaluation with fixed weights."""
+    with torch.no_grad():
+        token = _basis.set(cache(_layer_basis))
+        try:
+            yield
+        finally:
+            _basis.reset(token)
+
+
+def spectral_action(
+    states: Tensor,
+    factors: Tensor,
+    energies: Tensor,
+    *,
+    layer: int | None = None,
+    rows: Tensor | None = None,
+) -> Tensor:
+    """Apply exp(-i Q diag(energies) Q†), optionally returning selected output rows."""
+    basis = orthonormal_columns(factors) if layer is None else _basis.get()(factors, layer)
+    projected = (states @ basis.conj()) * (torch.exp(-1j * energies) - 1)
+    if rows is None:
+        return torch.addmm(states, projected, basis.T)
+    return states.gather(1, rows) + (projected[:, None] * basis[rows]).sum(-1)
+
+
+def target_spectral_probability(
+    states: Tensor, factors: Tensor, layer: int, energies: Tensor, targets: Tensor, size: int
+) -> Tensor:
+    """Contract only the target word across all auxiliary measurement outcomes."""
+    sectors = torch.arange(0, states.shape[1], size, device=targets.device)
+    rows = targets[:, None] + sectors
+    amplitudes = spectral_action(states, factors, energies, layer=layer, rows=rows)
+    return amplitudes.abs().square().sum(1)

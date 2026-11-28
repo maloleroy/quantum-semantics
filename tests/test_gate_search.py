@@ -93,3 +93,29 @@ def test_gate_search_control_initialization_and_gradients(
 def test_gate_search_rejects_incompatible_readout() -> None:
     with pytest.raises(ValueError, match="Gate search requires Born readout"):
         ModelConfig("gate_search", 8, 6, decoder="marginal")
+
+
+@pytest.mark.parametrize("count", [2, 5, 6, 9])
+@pytest.mark.parametrize("first", [0, 1])
+def test_brickwork_measurement_matches_individual_gates(count: int, first: int) -> None:
+    from src.gate_search import measured_pair_layer, pair_layer
+
+    seed_random(24)
+    dimension = 1 << count
+    states = torch.randn(3, 3, dimension, dtype=torch.complex128, requires_grad=True)
+    gates = torch.randn(3, count // 2, 4, 4, dtype=torch.complex128, requires_grad=True)
+    pairs = tuple(((q + first) % count, (q + first + 1) % count) for q in range(0, count - 1, 2))
+    targets = torch.tensor([0, 1, dimension // 2 - 1])
+    full = states
+    for gate, (left, right) in zip(gates.unbind(1), pairs, strict=True):
+        full = pair_action(full, gate, left, right)
+    torch.testing.assert_close(pair_layer(states, gates, pairs), full)
+    rows = torch.stack((targets, targets + dimension // 2), dim=-1)
+    expected = full.gather(2, rows[:, None].expand(-1, 3, -1)).abs().square().sum(-1)
+    actual = measured_pair_layer(states, gates, first, targets)
+    torch.testing.assert_close(actual, expected)
+    weights = torch.randn_like(actual)
+    want = torch.autograd.grad((expected * weights).sum(), (states, gates))
+    got = torch.autograd.grad((actual * weights).sum(), (states, gates))
+    for a, b in zip(got, want, strict=True):
+        torch.testing.assert_close(a, b)

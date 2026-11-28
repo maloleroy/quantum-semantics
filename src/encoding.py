@@ -6,8 +6,9 @@ from typing import Literal
 
 import torch
 from torch import Tensor
+from torch.nn.functional import embedding_bag
 
-from .quantum import cnot, qubits, rotate
+from .quantum import local_gate_product, qubits, rx_gates
 
 ContextMethod = Literal["exponential", "diagonal", "phase", "hash", "angular"]
 
@@ -84,10 +85,12 @@ def qcse_states(contexts: Tensor, size: int, config: ContextConfig | None = None
     if torch.any(lengths == 0):
         raise ValueError("QCSE needs at least one preceding token")
     result = torch.zeros((len(contexts), size), dtype=torch.complex128, device=contexts.device)
-    for length in range(1, contexts.shape[1] + 1):
+    # Undo the entire ascending CNOT ladder in one permutation. Each input
+    # bit is the XOR of its output bit and the preceding output bit.
+    basis = torch.arange(size, device=contexts.device)
+    permutation = basis ^ ((basis << 1) % size)
+    for length in sorted(set(map(int, lengths.cpu().numpy()))):
         rows = torch.where(lengths == length)[0]
-        if not rows.numel():
-            continue
         ids = contexts[rows, -length:]
         flat = context_matrices(ids, size, config).flatten(1)
         padding = torch.zeros(
@@ -97,13 +100,12 @@ def qcse_states(contexts: Tensor, size: int, config: ContextConfig | None = None
         state = torch.full(
             (len(rows), size), size**-0.5, dtype=torch.complex128, device=contexts.device
         )
-        for layer in range(angles.shape[1]):
-            for q in range(count):
-                state = rotate(state, q, angles[:, layer, q, 0], "x")
-                state = rotate(state, q, angles[:, layer, q, 1], "z")
-            for q in range(count - 1):
-                state = cnot(state, q, q + 1)
-        result = result.index_copy(0, rows, state)
+        for layer in angles.unbind(1):
+            phase = torch.exp(-0.5j * layer[..., 1])
+            rz = torch.stack((phase, phase.conj()), dim=-1)
+            gates = rz[..., None] * rx_gates(layer[..., 0])
+            state = local_gate_product(state, gates, 0)[:, permutation]
+        result.index_copy_(0, rows, state)
     return result
 
 
@@ -163,7 +165,7 @@ def pooled_angles(
         raise ValueError(
             "Content logits need position weights and example/context-minus-last shape"
         )
-    streams = (contexts[:, -1:], contexts[:, -recent:-1], contexts[:, :-recent])
+    last, near, far = contexts[:, -1:], contexts[:, -recent:-1], contexts[:, :-recent]
     positions = (
         slice(0, 0),
         slice(contexts.shape[1] - recent, None),
@@ -171,16 +173,21 @@ def pooled_angles(
     )
     stages: list[Tensor] = []
     for stage in range(table.shape[0]):
-        angles = table.new_zeros(len(contexts), table.shape[-1])
-        for stream, (ids, decay) in enumerate(zip(streams, (1.0, 0.7, 0.97), strict=True)):
+        angles = table[stage, 0, last[:, 0].clamp_min(0)] * (last >= 0)
+        for stream, (ids, decay) in enumerate(((near, 0.7), (far, 0.97)), start=1):
+            if not ids.shape[1]:
+                continue
             ages = torch.arange(ids.shape[1] - 1, -1, -1, dtype=table.dtype, device=contexts.device)
-            if position_logits is None or stream == 0:
+            if position_logits is None:
                 weights = (decay**ages) * (ids >= 0)
                 weights = weights / weights.sum(1, keepdim=True).clamp_min(1e-12)
-                angles = angles + (
-                    table[stage, stream, ids.clamp_min(0)] * weights[:, :, None]
-                ).sum(1)
-            elif ids.shape[1]:
+                angles = angles + embedding_bag(
+                    ids.clamp_min(0).contiguous(),
+                    table[stage, stream],
+                    mode="sum",
+                    per_sample_weights=weights,
+                )
+            else:
                 # Mask before softmax; an empty row is made finite then zeroed.
                 base = (ages * math.log(decay))[:, None]
                 logits = base + position_logits[stage, positions[stream]]
@@ -225,15 +232,12 @@ def context_content_scores(contexts: Tensor, queries: Tensor, keys: Tensor) -> T
     return (vectors * query[:, None]).sum(-1) / keys.shape[1] ** 0.5
 
 
-def product_states(angles: Tensor) -> Tensor:
+def product_states(angles: Tensor, *, dtype: torch.dtype = torch.complex128) -> Tensor:
     """Prepare independent RY rotations of zero qubits, in little-endian order."""
     if angles.ndim != 2 or angles.shape[1] < 1:
         raise ValueError("Expected one RY angle per example and qubit")
-    states = angles.new_ones(len(angles), 1)
-    for qubit in range(angles.shape[1]):
-        angle = angles[:, qubit, None] / 2
-        states = torch.cat((states * angle.cos(), states * angle.sin()), dim=1)
-    return states.to(torch.complex128)
+    half = angles / 2
+    return factor_product(half.cos(), half.sin()).to(dtype)
 
 
 def local_ry_rz(zero: Tensor, one: Tensor, y: Tensor, z: Tensor) -> tuple[Tensor, Tensor]:
@@ -287,10 +291,15 @@ def factor_product(zero: Tensor, one: Tensor) -> Tensor:
     """Tensor product of local zero/one amplitudes, with little-endian qubits."""
     if zero.ndim != 2 or zero.shape != one.shape or zero.shape[1] < 1:
         raise ValueError("Expected matching nonempty local amplitude arrays")
-    states = zero.new_ones(len(zero), 1)
-    for qubit in range(zero.shape[-1]):
-        states = torch.cat((states * zero[:, qubit, None], states * one[:, qubit, None]), dim=1)
-    return states
+    # Grow two half-registers first. Only the final outer product touches
+    # the full state, in both the forward and the backward pass.
+    halves: list[Tensor] = []
+    for start, end in ((0, zero.shape[1] // 2), (zero.shape[1] // 2, zero.shape[1])):
+        states = zero.new_ones(len(zero), 1)
+        for q in range(start, end):
+            states = torch.cat((states * zero[:, q, None], states * one[:, q, None]), dim=1)
+        halves.append(states)
+    return (halves[1][:, :, None] * halves[0][:, None, :]).flatten(1)
 
 
 def bloch_coordinates(zero: Tensor, one: Tensor) -> Tensor:

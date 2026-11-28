@@ -89,3 +89,41 @@ def test_qcse_window_encodes_only_latest_tokens() -> None:
     torch.testing.assert_close(model.states(contexts), qcse_states(contexts[:, -2:], 8))
     with pytest.raises(ValueError):
         ModelConfig("qcse", 8, 4, qcse_window=5)
+
+
+def test_grouped_qcse_preparation_matches_sequential_gates() -> None:
+    from src.encoding import ContextConfig, context_matrices
+
+    contexts = torch.tensor([[-1, -1, -1, 3], [-1, 2, 7, 5], [4, 1, 2, 7]])
+    actual = qcse_states(contexts, 32)
+    for index, context in enumerate(contexts):
+        ids = context[context >= 0][None]
+        angles = context_matrices(ids, 32, ContextConfig()).flatten()
+        angles = torch.cat((angles, angles.new_zeros(-len(angles) % 10))).reshape(-1, 5, 2)
+        state = torch.full((1, 32), 32**-0.5, dtype=torch.complex128)
+        for layer in angles:
+            for q, pair in enumerate(layer):
+                state = rotate(state, q, pair[0], "x")
+                state = rotate(state, q, pair[1], "z")
+            for q in range(4):
+                state = cnot(state, q, q + 1)
+        torch.testing.assert_close(actual[index], state[0], atol=1e-13, rtol=1e-12)
+
+
+def test_target_spectral_probability_matches_full_state_gradient() -> None:
+    from src.quantum import spectral_action, target_spectral_probability
+
+    seed_random(31)
+    states = torch.randn(3, 32, dtype=torch.complex128, requires_grad=True)
+    factors = torch.randn(2, 32, 4, 2, dtype=torch.float64, requires_grad=True)
+    energies = torch.randn(3, 4, dtype=torch.float64, requires_grad=True)
+    targets = torch.tensor([0, 6, 6])
+    actual = target_spectral_probability(states, factors, 1, energies, targets, 8)
+    full = spectral_action(states, factors[1], energies).abs().square().reshape(3, 4, 8).sum(1)
+    expected = full[torch.arange(3), targets]
+    torch.testing.assert_close(actual, expected)
+    inputs = (states, factors, energies)
+    want = torch.autograd.grad(expected.sum(), inputs)
+    got = torch.autograd.grad(actual.sum(), inputs)
+    for a, b in zip(got, want, strict=True):
+        torch.testing.assert_close(a, b, atol=1e-12, rtol=1e-11)

@@ -6,7 +6,7 @@ import torch
 
 from .data import Dataset, tokenize
 from .models import WordModel
-from .quantum import seed_random
+from .quantum import fixed_spectral_bases, seed_random
 
 
 def encode_prompt(dataset: Dataset, text: str) -> list[int]:
@@ -35,19 +35,18 @@ def generate(
     if not ids or steps < 1:
         raise ValueError("Supply a nonempty prompt and positive generation length")
     seed_random(seed)
-    drawn: list[int] = []
     model.eval()
-    with torch.no_grad():
-        for _ in range(steps):
-            history = ids[-dataset.window :]
-            context = torch.full((1, dataset.window), -1, dtype=torch.int64, device=model.device)
-            context[0, -len(history) :] = torch.tensor(history, device=model.device)
-            probabilities = model(context)[0]
-            selected = (
-                int(probabilities.argmax()) if argmax else int(torch.multinomial(probabilities, 1))
-            )
-            ids.append(selected)
-            drawn.append(selected)
+    window = dataset.window
+    history = ids[-window:]
+    tokens = torch.full((window + steps,), -1, dtype=torch.int64, device=model.device)
+    tokens[window - len(history) : window] = torch.as_tensor(history, device=model.device)
+    with fixed_spectral_bases():
+        for step in range(steps):
+            probabilities = model(tokens[None, step : step + window])[0]
+            selected = probabilities.argmax() if argmax else torch.multinomial(probabilities, 1)[0]
+            tokens[window + step] = selected
+    drawn = [int(token) for token in tokens[window:].cpu().numpy()]
+    ids.extend(drawn)
     if dataset.byte_pairs is None:
         return Generation(
             " ".join(dataset.vocabulary[token] for token in ids), tuple(drawn), drawn.count(0)
