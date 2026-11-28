@@ -67,6 +67,7 @@ Once a job has started, run `dgx start` on the local laptop. This will send a no
 
 ## Behavior and reporting to the user
 
+- When running a long task, don't keep watching its output until finishes; use smartly process detachment and your CLI interface to make the task completion "wake you up".
 - You fully own the code. This is your code, it's entirely yours to extend and refactor. The agent user only cares about the final results, not about you changing existing parts of the code.
 - Be concise and synthetic. Keep your reports short and easy to understand at a glance. Only report about the broad directions of the work, such as research findings, experimental outcomes, or system design.
 - Don't mention specific code or test files, commands, types, etc. unless it really is the heart of the discussion.
