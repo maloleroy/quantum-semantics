@@ -1,0 +1,9 @@
+model,original_ms_per_update,optimized_ms_per_update,speedup,original_peak_allocated_mib,optimized_peak_allocated_mib
+scaled_mlp,13.68,10.99,1.245,332.9,332.9
+scaled_hamiltonian,33.3,24.73,1.347,752.6,720.4
+scaled_gate_context,230.66,61.48,3.752,2084.2,1113.1
+scaled_gate_feedback,455.71,104.5,4.361,4194.6,1943.5
+scaled_qcse,668.44,129.93,5.145,4857.2,1938.4
+adaptive,674.82,527.69,1.279,5211.0,4829.3
+adaptive_mlp,158.19,76.75,2.061,2263.6,1883.9
+qcse,963.64,87.16,11.056,4051.2,1258.8

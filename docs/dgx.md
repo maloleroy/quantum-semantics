@@ -148,6 +148,41 @@ rsync -a dgx:quantum-semantics-cuda/output/slurm/ output/dgx-slurm/
 For several commands in one allocation, use a `set -euo pipefail` shell script
 under `output/` and submit `sbatch dgx.sbatch bash output/experiment.sh`.
 
+## Training and generation on the 10 GB slice, 28 November 2026
+
+On one A100 MIG 1g.10gb, the eight measured models trained **1.24–11.06× faster per
+update** with the optimized simulator. The largest improvement was raw QCSE with eight
+layers, from 964 to 87 ms. The contextual gate circuit improved from 231 to 61 ms
+and the feedback circuit from 456 to 105 ms. Their peak allocated memory fell from
+2,084 to 1,113 MiB and 4,195 to 1,944 MiB respectively.
+[Per-model update times and peak memory](experiments/dgx-training-optimization.csv).
+
+Jobs 12439 and 12441 compared revisions `903fa6a` and `e4a0279` with PyTorch
+2.14.0+cu130, seed 11, double precision, and 512 examples per update. Both used
+the same 18 consecutive training batches from the 4,096-token WikiText dataset.
+Times are medians of five synchronized blocks of three updates after three warmup
+updates. Peak allocations include the model, optimizer and those resident batches.
+The scaled models use their four-million-parameter screen configurations.
+The adaptive pair uses 16 qubits and rank 128. Raw QCSE uses its 16-token encoder
+and marginal readout. A separate full-depth probe completed seven 64-layer updates
+at batch 512 with 524,288 resident training contexts, peaking at **8.36 GiB
+allocated** and 8.53 GiB reserved on the same MIG profile (job 12436).
+
+Two complete two-epoch fits on 4,096 training and 1,024 validation examples
+included model construction, validation, selection, training-set scoring and file
+writes. Feedback took 13.37 s before and 5.43 s after. Scaled QCSE took 16.59 s
+before and 5.73 s after. Both selected the same epoch in each implementation,
+and their saved per-example validation scores differed by at most 6.1e-14.
+A separate CUDA comparison loaded the same perturbed weights into all 53 model
+kinds. Maximum absolute differences were 1.3e-15 for word probabilities and
+2.5e-15 for parameter gradients (rounded up).
+
+Generating 32 tokens on the adaptive model took 6.26 s before and 0.35 s after.
+The scaled MLP took 42.7 ms before and 24.8 ms after. These are medians of three
+runs after warmup. Both reproduced their respective sampled sequences at seed 42
+(jobs 12442 and 12443). Benchmark inputs, scripts and logs are identified in
+the local `output/optimization/` tools and the DGX checkout `~/qcse-perf-20261128/`.
+
 ## Verified execution and performance, 2–3 November 2026
 
 Slurm job **10773**, `prod80`, full A100, 16 allocated CPU threads, Python 3.12.3,
