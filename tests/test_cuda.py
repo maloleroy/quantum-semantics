@@ -123,3 +123,51 @@ def test_cuda_locked_training_and_generation(cuda_data: Dataset, tmp_path: Path)
     result = generate(dataset, model, "the river", steps=4, seed=7)
     assert result == generate(dataset, model, "the river", steps=4, seed=7)
     assert len(result.tokens) == 4
+
+
+def test_spectral_basis_falls_back_for_nearly_dependent_columns() -> None:
+    from src.quantum import (
+        _spectral_basis,  # pyright: ignore[reportPrivateUsage]
+        orthonormal_columns,
+        seed_random,
+        spectral_action,
+    )
+
+    seed_random(11)
+    factors = torch.randn(1024, 8, 2, dtype=torch.float64, device="cuda")
+    factors[:, -1] = factors[:, 0] + 1e-7 * factors[:, -1]
+    factors.requires_grad_()
+    assert _spectral_basis(factors).inverse_r is None
+    states = torch.randn(4, 1024, dtype=torch.complex128, device="cuda")
+    energies = torch.randn(4, 8, dtype=torch.float64, device="cuda")
+    basis = orthonormal_columns(factors)
+    expected = states + ((states @ basis.conj()) * (torch.exp(-1j * energies) - 1)) @ basis.T
+    torch.testing.assert_close(spectral_action(states, factors, energies), expected)
+    with torch.no_grad():
+        factors[:, -1].copy_(factors[:, 0])
+    with pytest.raises(ValueError, match="Rank-deficient"):
+        spectral_action(states, factors, energies)
+
+
+def test_fast_spectral_action_matches_householder_gradient() -> None:
+    from src.quantum import (
+        _spectral_basis,  # pyright: ignore[reportPrivateUsage]
+        orthonormal_columns,
+        seed_random,
+        spectral_action,
+    )
+
+    seed_random(11)
+    factors = torch.randn(1024, 8, 2, dtype=torch.float64, device="cuda", requires_grad=True)
+    states = torch.randn(4, 1024, dtype=torch.complex128, device="cuda")
+    energies = torch.randn(4, 8, dtype=torch.float64, device="cuda", requires_grad=True)
+    assert _spectral_basis(factors).inverse_r is not None
+    basis = orthonormal_columns(factors)
+    expected = states + ((states @ basis.conj()) * (torch.exp(-1j * energies) - 1)) @ basis.T
+    actual = spectral_action(states, factors, energies)
+    torch.testing.assert_close(actual, expected, atol=1e-12, rtol=1e-12)
+    cotangent = torch.randn_like(states)
+    want = torch.autograd.grad(expected, (factors, energies), cotangent)
+    got = torch.autograd.grad(actual, (factors, energies), cotangent)
+    for result, reference in zip(got, want, strict=True):
+        torch.testing.assert_close(result, reference, atol=1e-11, rtol=1e-10)

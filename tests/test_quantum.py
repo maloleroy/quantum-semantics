@@ -1,4 +1,5 @@
 import math
+from typing import Literal
 
 import pytest
 import torch
@@ -127,3 +128,30 @@ def test_target_spectral_probability_matches_full_state_gradient() -> None:
     got = torch.autograd.grad(actual.sum(), inputs)
     for a, b in zip(got, want, strict=True):
         torch.testing.assert_close(a, b, atol=1e-12, rtol=1e-11)
+
+
+@pytest.mark.parametrize("decoder", ["born", "rotated", "marginal"])
+@pytest.mark.parametrize("kind", ["hamiltonian", "dephased"])
+def test_dense_target_probability_matches_full_distribution(
+    kind: Literal["hamiltonian", "dephased"], decoder: Literal["born", "rotated", "marginal"]
+) -> None:
+    from src.models import HamiltonianModel
+
+    model = HamiltonianModel(
+        ModelConfig(
+            kind,
+            8,
+            4,
+            decoder=decoder,
+        )
+    )
+    contexts = torch.tensor([[1, 2, 1, 2], [-1, -1, 1, 3]])
+    targets = torch.tensor([2, 3])
+    expected = model(contexts).gather(1, targets[:, None]).flatten()
+    actual = model.target_probabilities(contexts, targets)
+    torch.testing.assert_close(actual, expected, rtol=1e-11, atol=1e-12)
+    parameters = tuple(parameter for parameter in model.parameters() if parameter.requires_grad)
+    want = torch.autograd.grad(expected.sum(), parameters)
+    got = torch.autograd.grad(actual.sum(), parameters)
+    for result, reference in zip(got, want, strict=True):
+        torch.testing.assert_close(result, reference, rtol=1e-10, atol=1e-11)

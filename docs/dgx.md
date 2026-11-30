@@ -183,6 +183,34 @@ runs after warmup. Both reproduced their respective sampled sequences at seed 42
 (jobs 12442 and 12443). Benchmark inputs, scripts and logs are identified in
 the local `output/optimization/` tools and the DGX checkout `~/qcse-perf-20261128/`.
 
+## Hamiltonian follow-up on the 10 GB slice
+
+The 16-qubit, rank-128 adaptive Hamiltonian improved from 527.69 to 244.38 ms per
+update. Peak allocated memory fell from 4,829 to 3,685 MiB. The rank-eight scaled
+Hamiltonian improved from 24.73 to 18.32 ms. Both measurements use batch 512,
+double precision, identical WikiText inputs and the update timing procedure above.
+[Hamiltonian update measurements](experiments/dgx-hamiltonian-optimization.csv).
+
+Profiling attributed 189 ms of the adaptive update to the two QR decompositions.
+For tall CUDA factors, the new path uses a small Gram matrix and Cholesky
+factorization. It checks orthogonality and conditioning before using the result,
+with Householder QR for factors outside those bounds. The first evolution projects
+the real input directly and forms its interleaved RZ phase from two half-registers.
+Supported CUDA configurations compile the large elementwise phase update, which
+adds a one-time compilation cost on a cold cache.
+
+Three-epoch fits on 8,192 training and 1,024 validation examples took 42.43 to
+38.07 s for adaptive and 2.98 to 3.73 s for scaled Hamiltonian, including startup
+and checkpoint writing (jobs 12456–12457). Both implementations selected the
+same epochs. The largest difference in saved validation arrays was 7.4e-12.
+These short wall-clock measurements include costs outside steady-state updates.
+
+The steady-state timings come from job 12458. During development, job 12453
+replayed trained weights for both models and compared against the previous path.
+The largest absolute differences were 1.5e-15 for word probabilities and 4.6e-16
+for gradients. Raw measurements are in the DGX checkout
+`~/qcse-hperf-20261128/`.
+
 ## Verified execution and performance, 2–3 November 2026
 
 Slurm job **10773**, `prod80`, full A100, 16 allocated CPU threads, Python 3.12.3,

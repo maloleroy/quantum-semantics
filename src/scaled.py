@@ -15,6 +15,7 @@ from .gate_search import (
     reset_branches,
 )
 from .quantum import (
+    first_spectral_phase,
     local_gate_product,
     qubits,
     rx_gates,
@@ -231,7 +232,13 @@ class HamiltonianHead(nn.Module):
         rotations = controls[:, len(self.factors) * self.rank :].reshape(
             len(features), len(self.factors) - 1, self.signs.shape[0]
         )
-        for layer in range(len(self.factors)):
+        first_layer = 0
+        if not states.is_complex() and len(self.factors) > 1:
+            states = first_spectral_phase(
+                states, self.factors, energies[:, 0], rotations[:, 0], self.signs.T
+            )
+            first_layer = 1
+        for layer in range(first_layer, len(self.factors)):
             if targets is not None and layer == len(self.factors) - 1:
                 return target_spectral_probability(
                     states, self.factors, layer, energies[:, layer], targets, self.size

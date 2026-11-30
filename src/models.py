@@ -32,8 +32,8 @@ from .gate_search import (
 )
 from .quantum import (
     ansatz,
-    evolve,
-    hermitian,
+    dense_operator,
+    first_spectral_phase,
     independent_bits,
     qubits,
     readout,
@@ -339,20 +339,30 @@ class HamiltonianModel(WordModel):
         )
 
     def operator(self) -> Tensor:
-        operator = evolve(hermitian(self.coefficients, self.config.size))
+        operator = dense_operator(self.coefficients, self.config.size)
         if self.config.decoder == "rotated":
             operator = readout(operator.T, self.readout_angles).T
         return operator
 
-    def forward(self, contexts: Tensor) -> Tensor:
+    def target_probabilities(self, contexts: Tensor, targets: Tensor) -> Tensor:
+        return self(contexts, targets)
+
+    def forward(self, contexts: Tensor, targets: Tensor | None = None) -> Tensor:
         states, operator = self.states(contexts), self.operator()
+        if targets is not None and self.config.decoder != "marginal":
+            rows = operator[targets]
+            if self.config.kind == "dephased":
+                return (states.abs().square() * rows.abs().square()).sum(1)
+            return (states * rows).sum(1).abs().square()
         probabilities = (
             states.abs().square() @ operator.abs().square().T
             if self.config.kind == "dephased"
             else (states @ operator.T).abs().square()
         )
         return (
-            independent_bits(probabilities) if self.config.decoder == "marginal" else probabilities
+            independent_bits(probabilities, targets)
+            if self.config.decoder == "marginal"
+            else probabilities
         )
 
 
@@ -397,7 +407,7 @@ class InterleavedModel(WordModel):
         )
 
     def evolve_states(self, states: Tensor, layer: int) -> Tensor:
-        return states @ evolve(hermitian(self.coefficients[layer], self.config.size)).T
+        return states @ dense_operator(self.coefficients, self.config.size, layer).T
 
     def forward(self, contexts: Tensor) -> Tensor:
         states = self.states(contexts)
@@ -660,11 +670,14 @@ class AdaptiveModel(ProductModel):
         return self(contexts, targets)
 
     def forward(self, contexts: Tensor, targets: Tensor | None = None) -> Tensor:
-        states, controls = product_inputs(
-            contexts, self.token_angles, self.control_offsets, self.config
+        initial, controls = product_inputs(
+            contexts, self.token_angles, self.control_offsets, self.config, dtype=torch.float64
         )
         shifts = spectral_controls(contexts, self.spectral_angles, self.config)
-        for layer in range(self.config.layers):
+        states = first_spectral_phase(
+            initial, self.factors, self.energies[0] + shifts, controls[:, 0], self.basis_z
+        )
+        for layer in range(1, self.config.layers):
             energies = self.energies[layer] + shifts
             if targets is not None and layer == self.config.layers - 1:
                 return target_spectral_probability(
@@ -758,10 +771,12 @@ class ScaledModel(WordModel):
         if isinstance(self.head, nn.Linear):
             logits = self.head(features) @ self.controller.tokens.T
             probabilities = cast(Tensor, logits + self.prior[contexts[:, -1]].log()).softmax(-1)
+        elif isinstance(self.head, HamiltonianHead):
+            return self.head(self.prior[contexts[:, -1]].sqrt(), features, targets)
         else:
             initial = self.states(contexts)
             states = torch.cat((initial, torch.zeros_like(initial)), dim=1)
-            if targets is not None and isinstance(self.head, (HamiltonianHead, GateHead)):
+            if targets is not None and isinstance(self.head, GateHead):
                 return self.head(states, features, targets)
             probabilities = cast(Tensor, self.head(states, features))
             if self.config.decoder == "marginal":
@@ -1308,7 +1323,7 @@ class HybridModel(WordModel):
                 self.config.latent, -1
             ).softmax(-1)
         else:
-            operator = evolve(hermitian(self.coefficients, self.config.latent))
+            operator = dense_operator(self.coefficients, self.config.latent)
             probabilities = (states @ operator.T).abs().square()
         return cast(Tensor, self.decoder(probabilities))
 

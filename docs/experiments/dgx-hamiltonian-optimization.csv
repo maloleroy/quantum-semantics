@@ -1,0 +1,3 @@
+model,previous_ms_per_update,optimized_ms_per_update,speedup,previous_peak_allocated_mib,optimized_peak_allocated_mib
+adaptive,527.69,244.38,2.159,4829.3,3684.8
+scaled_hamiltonian,24.73,18.32,1.350,720.4,575.0
