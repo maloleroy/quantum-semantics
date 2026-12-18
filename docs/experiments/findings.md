@@ -1536,3 +1536,29 @@ controller, and the prediction-head counts are reported separately. CUDA
 preflight 12182 verified full-batch gradients, updates and memory on a 10 GB
 A100 slice. Array 12183 launches three seeds and 12,288 updates per arm and
 seed. Audit 12184 is queued after the fits.
+
+
+## 77. Routed quantum token circuit with persistent memory (27 November 2026)
+
+The [routed quantum expert study](routed-experts.md) replaces full-circuit-per-token
+context pooling with sequential token-routed unitary experts acting on a 10-qubit
+token register plus a persistent 3- to 5-qubit quantum memory register on normalized
+Simple English Wikipedia (1,024-entry whitespace-aware ASCII BPE). Theory and
+ablations across 44 DGX fits establish that unital experts cannot cool memory
+(zero context gain, NLL 4.075), while swap-cooled factorized experts with channel
+bandwidth $d_{\mathrm{chan}} \ge D_M = 2^P$ sustain non-equilibrium memory purity
+(`0.416–0.434`) and coherence (`0.148–0.171`) over 128 tokens. At matched budget
+and parameter count (33.55M vs 34.05M), the 14-qubit coherent routed model trains
+**6.7× faster** (50.2 min vs 335.1 min) and decodes **331× faster on GPU** (0.591 vs
+195.48 ms/token) and **1,737× faster on CPU** (0.359 vs 623.47 ms/token) than the
+16-qubit full-circuit Hamiltonian. On a locked 16,384-target held-out test set
+(7,606 articles, job 12371), it matches the old 16-qubit Hamiltonian in NLL
+(`3.5454` vs `3.5349`, 95% CI `[−0.0059, +0.0281]`) and improves one-draw sampling
+success (`14.40%` prompt / `14.65%` conditioned vs `13.63%`, `+0.77 pp` CI
+`[+0.48, +1.04]`). However, completely dephasing the memory register between tokens
+consistently *improves* held-out NLL (`3.4789`, `−0.0665` nats) and sampling
+(`15.24%`, `+0.84 pp`) across all four matched pairs and two seeds, and classical
+recurrent baselines (`p3b_routed_rnn_h16` `3.3192`, `p3b_gru_h256` `2.7932`,
+`p3b_gru_25m` `2.4388`) remain far ahead; generated text stays incoherent.
+**Decision:** not adopted into `main`'s model code (kept unchanged); only these
+findings and structural constraints are retained in the knowledge base.

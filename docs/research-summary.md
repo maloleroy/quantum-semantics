@@ -153,3 +153,25 @@ modere aally Redyogical States suballyivult memorth with Fueld Comheore cr
 ```text
 on her Chan 1921 the starod eleages and sawulture of the Suned , fricon , but theatch Withach a funion ,
 ```
+
+## Sequential routed quantum experts (27 November 2026)
+
+Replacing full-circuit-per-token context pooling with a persistent 4-qubit quantum
+memory register, mid-circuit token reset, and classically routed swap-cooled unitary
+experts (`routed_factorized`, 14 qubits, 33.55M parameters) on normalized Simple
+English Wikipedia (1,024-entry whitespace-aware ASCII BPE) delivers **6.7× faster
+training** (50.2 min vs 335.1 min on a 10 GiB A100 MIG slice) and **331× faster GPU
+/ 1,737× faster CPU** per-token autoregressive decoding (`0.591` / `0.359` ms/token)
+than the 16-qubit full-circuit Hamiltonian (`195.5` / `623.5` ms/token). On 16,384
+locked held-out test targets (7,606 unseen articles), the coherent routed model
+matches the old 16-qubit Hamiltonian's NLL (`3.5454` vs `3.5349`) and beats it in
+one-draw sampling (`14.40%` prompt / `14.65%` conditioned vs `13.63%`) with zero
+classical context pooling. Controlled ablations show that non-unital cooling with
+bandwidth $d_{\mathrm{chan}} \ge 2^P$ is required for memory use, but completely
+dephasing the memory between tokens improves held-out NLL (`3.4789`) and sampling
+(`15.24%`) across scales and seeds, and classical recurrent baselines (`2.4388` NLL
+for a matched-parameter GRU) remain substantially ahead. Because the coherent
+architecture does not improve predictive likelihood or Top-1 accuracy and loses to
+its own dephased ablation, it was not adopted into the codebase and the current
+best model remains unchanged.
+[Full routed-expert study](experiments/routed-experts.md).
