@@ -517,3 +517,20 @@ selects epoch 4, then overfits strongly under the fixed recipe. Generation remai
 incoherent. GPU audit reproduces its saved arrays to 1.6e-14; no held-out test
 scoring or further training occurred. This is single-seed, reused-validation
 evidence, not quantum advantage or proof that scaling closed the earlier gap.
+
+On 27 November 2026, the [routed quantum expert study](experiments/routed-experts.md)
+replaced full-circuit-per-token context pooling with persistent quantum memory
+($P = 3\text{--}5$ qubits) and classically routed post-reset unitary experts on
+normalized Simple English Wikipedia (1,024-entry ASCII BPE). Swap-cooled factorized
+experts with channel bandwidth $d_{\mathrm{chan}} \ge 2^P$ match the 16-qubit
+full-circuit Hamiltonian's held-out test NLL (`3.5454` vs `3.5349` across 16,384
+test targets) and beat it in one-draw sampling (`14.40%` prompt / `14.65%`
+conditioned vs `13.63%`) using two fewer qubits (14 vs 16), zero classical context
+pooling, **6.7× faster training**, and **331× faster GPU / 1,737× faster CPU**
+steady-state decoding. Across four matched pairs and two seeds, dephasing the
+memory register between tokens improves held-out NLL (`3.4789`) and sampling
+(`15.24%`), indicating no inter-token coherence advantage, and nonlinear classical
+recurrent controls (`p3b_gru_h256` `2.7932`, `p3b_gru_25m` `2.4388`) remain far ahead.
+Because the coherent routed model does not improve NLL or Top-1 over the 16-qubit
+Hamiltonian and loses to its own dephased ablation, it was not merged into the
+model codebase; the current best model on `main` remains unchanged.
