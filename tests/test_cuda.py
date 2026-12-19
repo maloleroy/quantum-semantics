@@ -33,17 +33,9 @@ def test_cuda_probabilities_gradients_and_checkpoint(
     kind: ModelKind, cuda_data: Dataset, tmp_path: Path
 ) -> None:
     torch.set_num_threads(1)
-    config = ModelConfig(kind, cuda_data.size, cuda_data.window, rank=4, latent=4)
+    config = ModelConfig(kind, cuda_data.size, cuda_data.window, rank=4)
     cpu = build_model(config, cuda_data, 11)
     gpu = build_model(config, cuda_data, 11, "cuda")
-    if kind.startswith("prior"):
-        # Exercise learned dynamics rather than identity priors with exact ties.
-        # Argmax tie scores are discontinuous under CPU/CUDA roundoff.
-        with torch.no_grad():
-            for name, parameter in cpu.named_parameters():
-                if name in {"energies", "spectral_angles", "key_angles", "correction.weight"}:
-                    parameter.normal_(std=0.1)
-        gpu.load_state_dict(cpu.state_dict())
     contexts = torch.tensor(cuda_data.train.contexts[:4])
     expected = cpu(contexts)
     actual = gpu(contexts.cuda())
@@ -73,11 +65,6 @@ def test_cuda_probabilities_gradients_and_checkpoint(
     load_weights(tmp_path / "weights.npz", gpu)
     _, gpu_arrays = evaluate(gpu, cuda_data.validation)
     _, cpu_arrays = evaluate(cpu, cuda_data.validation)
-    if kind.startswith("prior"):
-        with torch.no_grad():
-            validation = cpu(torch.tensor(cuda_data.validation.contexts))
-        top = validation.topk(2, dim=1).values
-        assert torch.all(top[:, 0] - top[:, 1] > 1e-10)
     for key in gpu_arrays:
         np.testing.assert_allclose(
             gpu_arrays[key].astype(np.float64),

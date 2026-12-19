@@ -1,4 +1,4 @@
-"""One fit, validation selection, NPZ checkpoints and a separate locked test step."""
+"""Model fitting, validation selection, NPZ checkpoints and locked held-out scoring."""
 
 import math
 import shutil
@@ -12,9 +12,8 @@ import torch
 
 from .data import Dataset, IntArray
 from .device import device_metadata, execution_device, synchronize
-from .encoding import ContextMethod
 from .metrics import Metrics, evaluate
-from .models import AncillaModel, LowRankModel, ModelConfig, ModelKind, WordModel, build_model
+from .models import ModelConfig, ModelKind, WordModel, build_model
 from .storage import (
     Array,
     fingerprint,
@@ -33,87 +32,26 @@ class TrainConfig:
     epochs: int = 30
     batch_size: int = 128
     learning_rate: float = 0.001
-    selection: Literal["success", "nll"] = "success"
-    loss: Literal["nll", "success"] = "nll"
+    selection: Literal["nll", "success"] = "nll"
     lr_schedule: Literal["constant", "cosine"] = "constant"
     min_lr_ratio: float = 0.1
-    older_context_dropout: float = 0.0
     epoch_examples: int | None = None
-    factor_norm: float | None = None
 
     def __post_init__(self) -> None:
         if min(self.epochs, self.batch_size, self.learning_rate) <= 0:
             raise ValueError("Training budgets and learning rate must be positive")
         if self.lr_schedule not in {"constant", "cosine"} or not 0 < self.min_lr_ratio <= 1:
             raise ValueError("Use a constant/cosine schedule and a minimum LR ratio in (0, 1]")
-        if not 0 <= self.older_context_dropout <= 1:
-            raise ValueError("Older-context dropout must be in [0, 1]")
         if self.epoch_examples is not None and self.epoch_examples < 1:
             raise ValueError("Epoch example budget must be positive")
-        if self.factor_norm is not None and (
-            not math.isfinite(self.factor_norm) or self.factor_norm <= 0
-        ):
-            raise ValueError("Factor norm must be finite and positive")
-
-
-def factor_column_norms(model: WordModel) -> torch.Tensor:
-    """Raw complex column norms, independent of the reduced QR representation."""
-    if not isinstance(model, (AncillaModel, LowRankModel)) or not model.factors.requires_grad:
-        raise ValueError("Factor normalization requires trainable spectral factors")
-    return model.factors.detach().square().sum((1, 3)).sqrt()
-
-
-def normalize_factors(model: WordModel, target: float | None) -> None:
-    """Remove positive column-scale redundancy without changing the represented unitary.
-
-    Applied at initialization and after Adam steps. Optimizer moments are neither
-    reset nor rescaled: this defines a constrained optimization recipe, not an
-    equivalent continuation of an unconstrained Adam trajectory.
-    """
-    if target is None:
-        return
-    if not math.isfinite(target) or target <= 0:
-        raise ValueError("Factor norm must be finite and positive")
-    norms = factor_column_norms(model)
-    if not torch.isfinite(norms).all() or torch.any(norms <= 0):
-        raise ValueError("Cannot normalize zero or nonfinite factor columns")
-    assert isinstance(model, (AncillaModel, LowRankModel))
-    with torch.no_grad():
-        model.factors.mul_(target / norms[:, None, :, None])
 
 
 def training_order(training: TrainConfig, count: int, rng: np.random.Generator) -> IntArray:
-    """Shuffle without replacement, optionally sampling a fixed-size logical epoch.
-
-    Each epoch draws afresh from the full training pool. The default remains one
-    full permutation, with the same RNG trajectory as historical full-data epochs.
-    """
+    """Shuffle without replacement, optionally sampling a fixed-size logical epoch."""
     size = count if training.epoch_examples is None else training.epoch_examples
     if not 0 < size <= count:
         raise ValueError("Epoch example budget must not exceed the training pool")
     return rng.permutation(count)[:size]
-
-
-def mask_older_context(
-    contexts: torch.Tensor,
-    recent_window: int,
-    probability: float,
-    generator: torch.Generator,
-) -> torch.Tensor:
-    """Hide the entire older branch independently per row; never alter resident data.
-
-    This is training-only input masking, with no inverted-dropout scaling. Padding
-    stays -1 and the latest recent_window positions remain intact. A dedicated
-    generator keeps augmentation independent of initialization and row ordering.
-    """
-    if contexts.ndim != 2 or recent_window < 1 or not 0 <= probability <= 1:
-        raise ValueError("Need 2D contexts, a positive recent window and probability in [0, 1]")
-    if probability == 0 or recent_window >= contexts.shape[1]:
-        return contexts
-    hidden = torch.rand(len(contexts), generator=generator, device=contexts.device) < probability
-    masked = contexts.clone()
-    masked[:, :-recent_window].masked_fill_(hidden[:, None], -1)
-    return masked
 
 
 def epoch_learning_rate(training: TrainConfig, epoch: int) -> float:
@@ -142,17 +80,10 @@ class ModelRecord(TypedDict):
     size: int
     window: int
     layers: int
-    encoder: Literal["auto", "amplitude", "qcse"]
-    context_method: ContextMethod
-    decoder: Literal["born", "rotated", "marginal"]
-    latent: int
-    embedding: int
-    freeze_core: bool
     ancilla_size: int
     rank: int
     recent_window: int
-    amplitude_decay: float
-    phase_scale: float
+    freeze_core: bool
 
 
 class _Optimizer(Protocol):
@@ -190,7 +121,6 @@ def fit(
     if training.epoch_examples is not None and training.epoch_examples > len(dataset.train.targets):
         raise ValueError("Epoch example budget must not exceed the training pool")
     model = build_model(config, dataset, seed, target_device)
-    normalize_factors(model, training.factor_norm)
     output.mkdir()
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = (
@@ -211,14 +141,12 @@ def fit(
         and source.min() >= -1
         and source.max() <= 32767
     ):
-        # Transfer packed IDs once. Only the active minibatch needs int64 indexing.
         source = source.astype(np.int16)
     contexts = torch.as_tensor(source, device=target_device)
     del source
     targets = torch.as_tensor(dataset.train.targets, device=target_device)
     rng = np.random.default_rng(seed)
     seen = np.zeros(len(dataset.train.targets), dtype=np.bool_)
-    augmentation = torch.Generator(device=target_device).manual_seed(seed)
     best: dict[str, torch.Tensor] = {}
     best_arrays: dict[str, Array] = {}
     best_key, best_epoch = (-float("inf"), -float("inf")), 0
@@ -233,13 +161,6 @@ def fit(
                 f"{measured.nll:.6f}, sampling {measured.success:.2%}, "
                 f"argmax {measured.accuracy:.2%}",
                 flush=True,
-            )
-        if training.factor_norm is not None:
-            norms = factor_column_norms(model)
-            rows[-1].update(
-                factor_norm_min=float(norms.min()),
-                factor_norm_mean=float(norms.mean()),
-                factor_norm_max=float(norms.max()),
             )
         if selection_key(measured, training.selection) > best_key:
             best_key, best_epoch, validation = (
@@ -266,29 +187,16 @@ def fit(
         order = torch.tensor(indices, device=target_device)
         model.train()
         total = torch.zeros((), dtype=torch.float64, device=target_device)
-        changed_contexts = torch.zeros((), dtype=torch.int64, device=target_device)
         for start in range(0, len(order), training.batch_size):
             ids = order[start : start + training.batch_size]
             optimizer.zero_grad()
-            original = contexts[ids].long()
-            augmented = mask_older_context(
-                original, config.recent_window, training.older_context_dropout, augmentation
-            )
-            if training.older_context_dropout > 0:
-                changed_contexts += (augmented != original).any(dim=1).sum()
-            correct = model.target_probabilities(augmented, targets[ids])
-            loss = (
-                -correct.clamp_min(1e-30).log().mean()
-                if training.loss == "nll"
-                else -correct.mean()
-            )
+            correct = model.target_probabilities(contexts[ids].long(), targets[ids])
+            loss = -correct.clamp_min(1e-30).log().mean()
             torch.autograd.backward(loss)
             torch.nn.utils.clip_grad_norm_(parameters, 5.0)
             optimizer.step()
-            normalize_factors(model, training.factor_norm)
             total += loss.detach() * len(ids)
         rows[-1]["next_epoch_online_loss"] = float(total) / len(order)
-        rows[-1]["next_epoch_masked_contexts"] = int(changed_contexts)
     model.load_state_dict(best)
     del best, contexts, targets, optimizer
     save_weights(output / "weights.npz", model)

@@ -1,4 +1,4 @@
-"""Differentiable CPU/CUDA statevectors, small gates and exact Hermitian evolution."""
+"""Differentiable CPU/CUDA statevectors and exact Hermitian/low-rank spectral evolution."""
 
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -7,12 +7,10 @@ from dataclasses import dataclass
 from functools import cache
 from importlib.util import find_spec
 from shutil import which
-from typing import Literal, Protocol, cast
+from typing import Protocol, cast
 
 import torch
 from torch import Tensor
-
-Axis = Literal["x", "y", "z"]
 
 
 class _LinearAlgebra(Protocol):
@@ -81,120 +79,6 @@ def evolve(matrix: Tensor) -> Tensor:
     return cast(Tensor, _Evolution.apply(matrix))
 
 
-def rotate(states: Tensor, qubit: int, angle: Tensor, axis: Axis) -> Tensor:
-    count = qubits(states.shape[1])
-    if not 0 <= qubit < count or angle.numel() not in (1, len(states)):
-        raise ValueError("Rotation dimensions do not match the states")
-    values = states.reshape(len(states), -1, 2, 1 << qubit)
-    a, b = values[:, :, 0], values[:, :, 1]
-    c, s = torch.cos(angle / 2).reshape(-1, 1, 1), torch.sin(angle / 2).reshape(-1, 1, 1)
-    if axis == "x":
-        left, right = c * a - 1j * s * b, c * b - 1j * s * a
-    elif axis == "y":
-        left, right = c * a - s * b, s * a + c * b
-    else:
-        left, right = (c - 1j * s) * a, (c + 1j * s) * b
-    return torch.stack((left, right), dim=2).reshape_as(states)
-
-
-def local_gate_product(states: Tensor, gates: Tensor, first: int) -> Tensor:
-    """Apply adjacent disjoint gates ordered from low to high qubit.
-
-    Group up to four wires into a small Kronecker product. Each batched GEMM
-    writes the contracted wires at the high end, exposing the next group at
-    the low end without repacking a full statevector between contractions.
-    Leading state dimensions after the batch (e.g. reset branches) are spectators.
-    """
-    gate_batches, slots, width, _ = gates.shape
-    batch = len(states)
-    wires = width.bit_length() - 1
-    low = 1 << first
-    span = width**slots
-    blocks = states.reshape(batch, -1, span, low).transpose(2, 3)
-    spectators = blocks.shape[1]
-    group_size = 4 // wires
-    for start in range(0, slots, group_size):
-        group = gates[:, start : start + group_size]
-        matrix = group[:, 0]
-        for high in group.unbind(1)[1:]:
-            matrix = (high[:, :, None, :, None] * matrix[:, None, :, None, :]).reshape(
-                gate_batches, high.shape[1] * matrix.shape[1], -1
-            )
-        vectors = blocks.reshape(batch, -1, matrix.shape[1])
-        blocks = matrix @ vectors.transpose(1, 2)
-    return blocks.reshape(batch, span, spectators, low).permute(0, 2, 1, 3).reshape_as(states)
-
-
-def rx_gates(angles: Tensor) -> Tensor:
-    half = angles / 2
-    cosine, sine = half.cos(), -1j * half.sin()
-    return torch.stack((cosine, sine, sine, cosine), -1).reshape(*angles.shape, 2, 2)
-
-
-def cnot(states: Tensor, control: int, target: int) -> Tensor:
-    count = qubits(states.shape[1])
-    if control == target or min(control, target) < 0 or max(control, target) >= count:
-        raise ValueError("Invalid CNOT pair")
-    indices = torch.arange(states.shape[1], device=states.device)
-    permutation = indices ^ (((indices >> control) & 1) << target)
-    return states[:, permutation]
-
-
-def ansatz(states: Tensor, weights: Tensor) -> Tensor:
-    count = qubits(states.shape[1])
-    if weights.ndim != 2 or weights.shape[1] != 3 * count - 1:
-        raise ValueError("Expected RX/RZ/CRZ weights for each layer")
-    indices = torch.arange(states.shape[1], device=states.device)
-    bits = ((indices[:, None] >> torch.arange(count, device=states.device)) & 1).double()
-    z = 1 - 2 * bits
-    phase_basis = torch.cat((z, bits[:, :-1] * z[:, 1:]), dim=1)
-    phases = torch.cat((weights[:, 1 : 2 * count : 2], weights[:, 2 * count :]), dim=1)
-    phases = torch.exp(-0.5j * (phases @ phase_basis.T))
-    rotations = rx_gates(weights[:, : 2 * count : 2])
-    for rotation, phase in zip(rotations.unbind(), phases.unbind(), strict=True):
-        states = local_gate_product(states, rotation[None], 0) * phase
-    return states
-
-
-def readout(states: Tensor, angles: Tensor) -> Tensor:
-    if angles.shape != (qubits(states.shape[1]), 2):
-        raise ValueError("Readout needs RX/RY angles for each measured qubit")
-    for q, pair in enumerate(angles):
-        states = rotate(states, q, pair[0], "x")
-        states = rotate(states, q, pair[1], "y")
-    return states
-
-
-def independent_bits(probabilities: Tensor, targets: Tensor | None = None) -> Tensor:
-    """Classical marginal decoder; not the circuit's joint one-shot distribution."""
-    count = qubits(probabilities.shape[1])
-    ids = torch.arange(probabilities.shape[1], device=probabilities.device)
-    bits = ((ids[:, None] >> torch.arange(count, device=probabilities.device)) & 1).bool()
-    marginals = probabilities @ bits.double()
-    if targets is not None:
-        return torch.where(bits[targets], marginals, 1 - marginals).prod(-1)
-    joint = probabilities.new_ones(len(probabilities), 1)
-    for bit in marginals.unbind(1):
-        one = bit[:, None]
-        joint = torch.cat((joint * (1 - one), joint * one), dim=1)
-    return joint
-
-
-def graph_hamiltonian(counts: Tensor, directed: bool = False) -> Tensor:
-    """Training-count association graph, or Hermitian source/target dilation."""
-    if directed:
-        prior = (counts + 0.5) / (counts.sum(1, keepdim=True) + 0.5 * counts.shape[1])
-        coupling = prior.sqrt()
-        zero = torch.zeros_like(coupling)
-        matrix = torch.cat((torch.cat((zero, coupling), 1), torch.cat((coupling.T, zero), 1)), 0)
-        norm = _linalg.eigh(coupling.T @ coupling)[0][-1].sqrt()
-        return (matrix / norm).to(torch.complex128)
-    adjacency = counts + counts.T
-    adjacency = adjacency - torch.diag(torch.diag(adjacency))
-    degree = adjacency.sum(1).clamp_min(1).rsqrt()
-    return (degree[:, None] * adjacency * degree[None]).to(torch.complex128)
-
-
 def orthonormal_columns(factors: Tensor) -> Tensor:
     """Reduced complex QR for a full-column-rank spectral parameterization."""
     basis, triangular = _linalg.qr(torch.view_as_complex(factors.contiguous()))
@@ -259,21 +143,19 @@ _basis: ContextVar[Callable[[Tensor, int], _SpectralBasis]] = ContextVar(
 )
 
 
-def _dense_operator(coefficients: Tensor, dimension: int, layer: int | None) -> Tensor:
-    values = coefficients if layer is None else coefficients[layer]
-    return evolve(hermitian(values, dimension))
+def _dense_operator(coefficients: Tensor, dimension: int) -> Tensor:
+    return evolve(hermitian(coefficients, dimension))
 
 
-_dense: ContextVar[Callable[[Tensor, int, int | None], Tensor]] = ContextVar(
+_dense: ContextVar[Callable[[Tensor, int], Tensor]] = ContextVar(
     "dense_operator", default=_dense_operator
 )
 
 
-def dense_operator(coefficients: Tensor, dimension: int, layer: int | None = None) -> Tensor:
-    # Large dense models can have several operators. Keep the memory cost
-    # bounded by caching only operators up to 16 MiB apiece.
+def dense_operator(coefficients: Tensor, dimension: int) -> Tensor:
+    # Keep cached dense operators bounded to 16 MiB apiece.
     operation = _dense.get() if dimension <= 1024 else _dense_operator
-    return operation(coefficients, dimension, layer)
+    return operation(coefficients, dimension)
 
 
 @contextmanager
@@ -294,8 +176,8 @@ def _spectral_coefficients(states: Tensor, basis: _SpectralBasis, energies: Tens
     if states.is_complex():
         projected = states @ columns.conj()
     else:
-        # Real preparations need only one real GEMM, including when the
-        # trailing ancilla sectors are implicitly zero.
+        # Real preparations need only one real GEMM, including when trailing
+        # ancilla sectors are implicitly zero.
         packed = torch.view_as_real(columns[: states.shape[1]].contiguous()).flatten(1)
         projected = torch.view_as_complex((states @ packed).reshape(len(states), -1, 2)).conj()
     inverse = basis.inverse_r
@@ -343,8 +225,7 @@ def first_spectral_phase(
     update = _spectral_coefficients(initial, basis, energies) @ basis.columns.T
     if initial.shape[1] < update.shape[1]:
         initial = torch.nn.functional.pad(initial, (0, update.shape[1] - initial.shape[1]))
-    # Each half-register contributes its own diagonal phase. Only O(sqrt(D))
-    # trigonometric values are needed per example.
+    # Each half-register contributes its own diagonal phase; only O(sqrt(D)) trig ops per row.
     split = angles.shape[1] // 2
     stride = 1 << split
     low = torch.exp(-0.5j * (angles[:, :split] @ signs[:stride, :split].T))
@@ -374,7 +255,9 @@ def spectral_action(
     basis = _spectral_basis(factors) if layer is None else _basis.get()(factors, layer)
     projected = _spectral_coefficients(states, basis, energies)
     if rows is None:
-        return torch.addmm(states, projected, basis.columns.T)
+        if states.is_complex():
+            return torch.addmm(states, projected, basis.columns.T)
+        return states + projected @ basis.columns.T
     return states.gather(1, rows) + (projected[:, None] * basis.columns[rows]).sum(-1)
 
 

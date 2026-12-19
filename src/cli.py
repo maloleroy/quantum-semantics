@@ -1,4 +1,4 @@
-"""Prepare a corpus, fit models, lock/evaluate a run, or sample the next word."""
+"""Prepare a corpus, fit models, lock/evaluate a run, or sample the next token."""
 
 import argparse
 import os
@@ -8,7 +8,6 @@ from typing import Literal
 import torch
 
 from .data import Dataset, prepare
-from .encoding import ContextMethod
 from .generation import encode_prompt, generate
 from .metrics import plot_history
 from .models import MODEL_KINDS, ModelConfig, ModelKind
@@ -42,27 +41,15 @@ class Arguments(argparse.Namespace):
     lr: float
     lr_schedule: Literal["constant", "cosine"]
     min_lr_ratio: float
-    older_context_dropout: float
     epoch_examples: int | None
-    factor_norm: float | None
     device: str
     threads: int
     layers: int
     ancilla_size: int
     rank: int
     recent_window: int
-    qcse_window: int | None
-    amplitude_decay: float
-    phase_scale: float
-    latent: int
-    embedding: int
-    parameter_budget: int | None
-    encoder: Literal["auto", "amplitude", "qcse"]
-    context_method: ContextMethod
-    decoder: Literal["born", "rotated", "marginal"]
     freeze_core: bool
-    selection: Literal["success", "nll"]
-    loss: Literal["success", "nll"]
+    selection: Literal["nll", "success"]
     argmax: bool
     seed: int
 
@@ -81,13 +68,13 @@ def parse_arguments() -> Arguments:
         help="Sentence CSV/text file, WikiText directory, or train/validation/test JSONL directory",
     )
     data.add_argument("--output", type=Path, default=Path("output"))
-    data.add_argument("--vocabulary", type=int, default=64)
-    data.add_argument("--window", type=int, default=4)
+    data.add_argument("--vocabulary", type=int, default=512)
+    data.add_argument("--window", type=int, default=16)
     data.add_argument("--train-limit", type=int, default=32768)
     data.add_argument("--validation-limit", type=int, default=4096)
     data.add_argument("--test-limit", type=int, default=8192)
     data.add_argument("--split-seed", type=int, default=20261026)
-    data.add_argument("--tokenizer", choices=["words", "byte-bpe"], default="words")
+    data.add_argument("--tokenizer", choices=["words", "byte-bpe"], default="byte-bpe")
     fitting = commands.add_parser("train", help="Validation selection only; never score test")
     fitting.add_argument("--dataset", type=Path, required=True)
     fitting.add_argument("--output", type=Path, default=Path("output"))
@@ -95,56 +82,29 @@ def parse_arguments() -> Arguments:
         "--models",
         nargs="+",
         choices=MODEL_KINDS,
-        default=["hamiltonian", "dephased", "mlp", "bigram"],
+        default=["adaptive", "adaptive_mlp", "bigram"],
     )
-    fitting.add_argument("--seeds", type=int, nargs="+", default=[11, 22, 33])
+    fitting.add_argument("--seeds", type=int, nargs="+", default=[11])
     fitting.add_argument("--epochs", type=int, default=30)
     fitting.add_argument("--batch-size", type=int, default=128)
-    fitting.add_argument("--lr", type=float, default=0.001)
+    fitting.add_argument("--lr", type=float, default=0.003)
     fitting.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant")
     fitting.add_argument("--min-lr-ratio", type=float, default=0.1)
-    fitting.add_argument(
-        "--factor-norm",
-        type=float,
-        help="Normalize spectral columns initially and after Adam steps; keep optimizer moments",
-    )
     fitting.add_argument(
         "--epoch-examples",
         type=int,
         help="Draw this many training rows without replacement per epoch (default: all rows)",
     )
-    fitting.add_argument(
-        "--older-context-dropout",
-        type=float,
-        default=0.0,
-        help="Training-only probability of masking all positions before --recent-window",
-    )
-    fitting.add_argument("--ancilla-size", type=int, default=2)
-    fitting.add_argument("--recent-window", type=int, default=4)
-    fitting.add_argument(
-        "--qcse-window", type=int, help="QCSE encodes only the latest tokens (default: all)"
-    )
-    fitting.add_argument("--amplitude-decay", type=float, default=0.7)
-    fitting.add_argument("--rank", type=int, default=32)
-    fitting.add_argument("--phase-scale", type=float, default=1.0)
     fitting.add_argument("--layers", type=int, default=2)
-    fitting.add_argument("--latent", type=int, default=16)
-    fitting.add_argument("--embedding", type=int, default=16)
-    fitting.add_argument("--parameter-budget", type=int, help="Target count for scaled models")
-    fitting.add_argument("--encoder", choices=["auto", "amplitude", "qcse"], default="auto")
-    fitting.add_argument(
-        "--context-method",
-        choices=["exponential", "diagonal", "phase", "hash", "angular"],
-        default="exponential",
-    )
-    fitting.add_argument("--decoder", choices=["born", "rotated", "marginal"], default="born")
+    fitting.add_argument("--ancilla-size", type=int, default=2)
+    fitting.add_argument("--rank", type=int, default=32)
+    fitting.add_argument("--recent-window", type=int, default=16)
     fitting.add_argument("--freeze-core", action="store_true")
-    fitting.add_argument("--selection", choices=["success", "nll"], default="success")
-    fitting.add_argument("--loss", choices=["nll", "success"], default="nll")
+    fitting.add_argument("--selection", choices=["nll", "success"], default="nll")
     scoring = commands.add_parser("evaluate", help="Score every locked fit once on held-out test")
     scoring.add_argument("--run", type=Path, required=True)
     predicting = commands.add_parser(
-        "predict", help="Sample a next word; argmax is a separate diagnostic"
+        "predict", help="Sample a next token; argmax is a separate diagnostic"
     )
     predicting.add_argument("--run", type=Path, required=True)
     predicting.add_argument("--fit", required=True)
@@ -202,6 +162,7 @@ def main() -> None:
     torch.set_num_threads(args.threads)
     if args.command == "train":
         dataset = Dataset.load(args.dataset)
+        recent = min(args.recent_window, dataset.window)
         configs = [
             ModelConfig(
                 kind,
@@ -210,16 +171,7 @@ def main() -> None:
                 layers=args.layers,
                 ancilla_size=args.ancilla_size,
                 rank=args.rank,
-                phase_scale=args.phase_scale,
-                amplitude_decay=args.amplitude_decay,
-                recent_window=args.recent_window,
-                qcse_window=args.qcse_window,
-                encoder=args.encoder,
-                context_method=args.context_method,
-                decoder=args.decoder,
-                latent=args.latent,
-                embedding=args.embedding,
-                parameter_budget=args.parameter_budget,
+                recent_window=recent,
                 freeze_core=args.freeze_core,
             )
             for kind in args.models
@@ -229,12 +181,9 @@ def main() -> None:
             args.batch_size,
             args.lr,
             args.selection,
-            args.loss,
             args.lr_schedule,
             args.min_lr_ratio,
-            args.older_context_dropout,
             args.epoch_examples,
-            args.factor_norm,
         )
         train(args.dataset, configs, settings, args.seeds, args.output, args.device)
     elif args.command == "evaluate":
